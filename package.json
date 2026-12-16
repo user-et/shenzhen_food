@@ -1,0 +1,22 @@
+{
+  "name": "shenzhen-fenjue",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "深圳焚诀 · 深圳本地美食检索站（frontend / backend / database 分层）",
+  "scripts": {
+    "build:db": "node database/scripts/build-v2.mjs",
+    "fetch:sheet": "node database/scripts/fetch-sheet.mjs",
+    "dev": "node backend/src/server.mjs",
+    "start": "node backend/src/server.mjs",
+    "test": "node --test database/test/import.test.mjs database/test/v2.test.mjs database/test/backup.test.mjs database/test/import-source.test.mjs backend/test/api.test.mjs backend/test/community.test.mjs frontend/test/helpers.test.mjs",
+    "build:legacy": "node database/scripts/build-db.mjs",
+    "create:user": "node database/scripts/create-user.mjs",
+    "backup:db": "node database/scripts/backup-db.mjs",
+    "sync:db": "node database/scripts/import-source.mjs",
+    "migrate:votes": "node database/scripts/migrate-votes.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,0 +1,17 @@
+# 备选方案（不使用 Docker Compose 时）。路径、用户、Node 位置按你的服务器实际情况调整。
+[Unit]
+Description=szms Shenzhen food guide
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/szms
+Environment=SZMS_HOST=127.0.0.1
+Environment=SZMS_PORT=43118
+ExecStart=/usr/local/bin/node backend/src/server.mjs
+Restart=on-failure
+RestartSec=2
+User=node
+
+[Install]
+WantedBy=multi-user.target

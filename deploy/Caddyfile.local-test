@@ -1,0 +1,16 @@
+# 本地验证用：不用改 DNS，直接带 Host 头验证代理路由。
+# 用法：caddy run --config deploy/Caddyfile.local-test --adapter caddyfile
+{
+	admin off
+	auto_https off
+}
+
+:43119 {
+	@szms host szms.agentloom.cn
+	handle @szms {
+		reverse_proxy 127.0.0.1:43118
+	}
+	handle {
+		respond "unknown host" 404
+	}
+}

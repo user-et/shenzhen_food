@@ -1,0 +1,13 @@
+# Host Caddy site block for the Docker Compose deployment.
+#
+# The Compose stack only publishes Node on the host loopback:
+#   docker compose up -d
+#   127.0.0.1:43118 -> container 43118
+#
+# Caddy itself is NOT part of docker-compose.yml. The host must run Caddy
+# (or an equivalent reverse proxy) to handle TLS and the public domain.
+# If you change the host port in docker-compose.yml, update this upstream.
+szms.agentloom.cn {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:43118
+}

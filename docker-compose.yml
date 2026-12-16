@@ -1,0 +1,40 @@
+# App-only Compose stack.
+# REQUIREMENT: the host must run Caddy (or another reverse proxy) on 80/443 and
+# reverse_proxy szms.agentloom.cn -> 127.0.0.1:43118. See deploy/Caddyfile.
+# The container's host port is published on loopback only; without Caddy the
+# site is not available at the public domain.
+#
+# No Dockerfile is needed: the app has zero runtime dependencies and the source
+# is mounted read-only. SQLite data and backups are mounted read-write.
+services:
+  szms:
+    image: node:24-slim
+    working_dir: /app
+    command: ["node", "backend/src/server.mjs"]
+    restart: unless-stopped
+    # Keep this aligned with the owner of database/data and database/backups.
+    user: "1000:1000"
+    init: true
+    ports:
+      - "127.0.0.1:43118:43118"
+    environment:
+      SZMS_HOST: "0.0.0.0"
+      SZMS_PORT: "43118"
+      SZMS_DB_PATH: /app/database/data/szms.sqlite
+      SZMS_FRONTEND_DIR: /app/frontend
+      SZMS_BACKUP_DIR: /app/database/backups
+      SZMS_BACKUP_INTERVAL_HOURS: "24"
+      SZMS_BACKUP_KEEP_DAYS: "30"
+    volumes:
+      - ./:/app:ro
+      - ./database/data:/app/database/data
+      - ./database/backups:/app/database/backups
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:43118/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
