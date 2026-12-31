@@ -50,7 +50,6 @@ import {
 import { D1_MAX_STATEMENT_BYTES, sqlLiteral, utf8ByteLength } from '../lib/sql-format.mjs'
 import { createCommunityStore } from '../../backend/src/community.mjs'
 
-const schemaV2Path = fileURLToPath(new URL('../schema-v2.sql', import.meta.url))
 const d1InitPath = fileURLToPath(new URL('../d1/0001_init.sql', import.meta.url))
 const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', import.meta.url))
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
@@ -200,20 +199,21 @@ function assertNormalizedMatchesSqlite(normalized, db) {
   )
 }
 
-test('d1/0001_init.sql has no PRAGMA/BEGIN/COMMIT, is idempotent, and matches schema-v2.sql 1:1 (25 tables + 2 views)', () => {
+test('d1/0001_init.sql is the single v2 schema source of truth (25 tables + 2 views, no PRAGMA/BEGIN/COMMIT, idempotent)', () => {
   const d1Sql = readFileSync(d1InitPath, 'utf8')
-  const v2Sql = readFileSync(schemaV2Path, 'utf8')
 
+  assert.equal(existsSync(fileURLToPath(new URL('../schema-v2.sql', import.meta.url))), false, 'duplicate schema-v2.sql must not exist')
   assert.ok(!/^\s*PRAGMA\b/im.test(d1Sql), '0001_init.sql must not contain PRAGMA statements')
   assert.ok(!/^\s*(?:BEGIN|COMMIT|ROLLBACK)\b/im.test(d1Sql), '0001_init.sql must not contain transaction statements')
 
   const d1Meta = inspectSchema(d1Sql)
-  const v2Meta = inspectSchema(v2Sql)
   assert.equal(d1Meta.tables.length, 25)
-  assert.deepEqual(d1Meta.tables, v2Meta.tables)
-  assert.deepEqual(d1Meta.columns, v2Meta.columns)
-  assert.deepEqual(d1Meta.views, v2Meta.views)
-  assert.deepEqual(d1Meta.indexes, v2Meta.indexes)
+  assert.deepEqual(d1Meta.tables, [...TABLE_INSERT_ORDER].sort())
+  assert.deepEqual(d1Meta.views, ['shop_stats', 'user_contribution_stats'])
+  assert.ok(d1Meta.indexes.includes('idx_guest_recommendation_votes_rec'))
+  assert.ok(d1Meta.indexes.includes('idx_shop_checkins_shop'))
+  assert.ok(d1Meta.indexes.includes('ux_recommendations_sheet_row'))
+  assert.ok(d1Meta.indexes.includes('ux_reports_sheet_row'))
 
   const d1Dir = fileURLToPath(new URL('../d1', import.meta.url))
   const entries = readdirSync(d1Dir)
@@ -372,7 +372,7 @@ test('export-d1.mjs produces D1-safe sync SQL with BRAND_ALIASES stubs, hidden s
   }
 })
 
-test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs loginWithCode', () => {
+test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs loginWithCode', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-user-'))
   const dbPath = join(dir, 'd1-user.sqlite')
   try {
@@ -394,7 +394,7 @@ test('d1-create-user.mjs emits hash-only SQL compatible with community.mjs login
 
     const store = createCommunityStore(dbPath)
     try {
-      const login = store.loginWithCode(created.inviteCode)
+      const login = await store.loginWithCode(created.inviteCode)
       assert.ok(login)
       assert.equal(login.user.id, created.user.id)
       assert.equal(login.user.displayName, '云端管理员')
@@ -417,16 +417,16 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
     const store = createCommunityStore(srcDbPath)
     let admin
     try {
-      admin = store.createUserWithCode({ displayName: '备份管理员', role: 'admin', label: '主管理员' })
-      store.loginWithCode(admin.inviteCode)
-      store.loginWithWechat({
+      admin = await store.createUserWithCode({ displayName: '备份管理员', role: 'admin', label: '主管理员' })
+      await store.loginWithCode(admin.inviteCode)
+      await store.loginWithWechat({
         channel: 'service_account',
         appId: 'wx-backup',
         openid: 'open-backup',
         unionid: 'union-backup',
         nickname: '微信备份测试',
       })
-      store.createOAuthState({ channel: 'service_account', mode: 'login' })
+      await store.createOAuthState({ channel: 'service_account', mode: 'login' })
     } finally {
       store.close()
     }
@@ -484,6 +484,14 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
 
     const restored = await restoreBackupToSqlite(payload, restoredLocalPath)
     assert.equal(restored.tablesSha256, payload.integrity.tablesSha256)
+    const checkWal = new DatabaseSync(restoredLocalPath, { readOnly: true })
+    try {
+      assert.equal(checkWal.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
+    } finally {
+      checkWal.close()
+    }
+    const { extractInitStatements } = await import('../scripts/_sqlite.mjs')
+    assert.throws(() => extractInitStatements(['nonexistent_table_xyz']), /未找到以下 DDL 对象.*nonexistent_table_xyz/)
     const reExportedLocal = await exportSqliteToBackupPayload(restoredLocalPath)
     assert.equal(reExportedLocal.integrity.tablesSha256, payload.integrity.tablesSha256)
 
@@ -496,7 +504,7 @@ test('backup-format.mjs and d1-backup.mjs round-trip all 25 tables including mer
   }
 })
 
-test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account & votes) and upstream-d038e1e DB cleanly', () => {
+test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account & votes) and upstream-d038e1e DB cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-d1-upgrade-'))
   const pilotPath = join(dir, 'pilot-old.sqlite')
   const upstreamPath = join(dir, 'upstream.sqlite')
@@ -545,7 +553,7 @@ test('d1-upgrade-sql.mjs upgrades pre-d038e1e pilot DB (preserving admin account
 
     const store = createCommunityStore(pilotPath)
     try {
-      const login = store.loginWithCode('pilot-test-secret-code')
+      const login = await store.loginWithCode('pilot-test-secret-code')
       assert.ok(login)
       assert.equal(login.user.displayName, 'admin')
       assert.equal(login.user.role, 'admin')
@@ -623,8 +631,8 @@ test('migrate-all.mjs upgrades a legacy pre-d038e1e local VPS DB in one step wit
     upgraded.close()
 
     const crlfSchema = join(dir, 'crlf-schema.sql')
-    writeFileSync(crlfSchema, readFileSync(schemaV2Path, 'utf8').replace(/\n/g, '\r\n'))
-    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW shop_stats/)
+    writeFileSync(crlfSchema, readFileSync(d1InitPath, 'utf8').replace(/\n/g, '\r\n'))
+    assert.match(extractShopStatsViewDefinition(crlfSchema), /^CREATE VIEW(?:\s+IF NOT EXISTS)?\s+shop_stats/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -938,3 +946,48 @@ test('live snapshot: sheet-normalize.mjs & export-d1.mjs match build-v2.mjs row-
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('catalog_version is volatile for contentHash and export-d1.mjs atomically increments remote D1 catalog_version without local overwrite', async () => {
+  const { canonicalSourceContentJson } = await import('../lib/sheet-normalize.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'szms-d1-catver-'))
+  const localDbPath = join(dir, 'local.sqlite')
+  const remoteDbPath = join(dir, 'remote-d1.sqlite')
+  try {
+    // 1) canonicalSourceContentJson ignores catalog_version changes.
+    const raw = JSON.parse(readFileSync(fixturePath, 'utf8'))
+    const norm = await normalizeSheetToV2(raw)
+    const baseJson = canonicalSourceContentJson(norm)
+    const withCatVerJson = canonicalSourceContentJson({
+      ...norm,
+      appMeta: [...norm.appMeta, { key: 'catalog_version', value: '999' }],
+    })
+    assert.equal(withCatVerJson, baseJson, 'catalog_version must not affect canonical source content hash')
+
+    // 2) Export from a local DB with catalog_version='2' and NO pre-stored source_content_hash
+    //    must compute the exact same contentHash AND increment remote D1 catalog_version from '50' to '51'.
+    buildV2Database({ sourcePath: fixturePath, dbPath: localDbPath })
+    const localDb = new DatabaseSync(localDbPath)
+    localDb.prepare("DELETE FROM app_meta WHERE key = 'source_content_hash'").run()
+    localDb.prepare("INSERT INTO app_meta(key, value) VALUES ('catalog_version', '2')").run()
+    localDb.close()
+
+    const exported = exportD1Sql({ dbPath: localDbPath, syncTs: '2026-12-30T04:00:00.000Z' })
+    assert.equal(exported.contentHash, norm.contentHash)
+    assert.ok(!exported.sql.includes("VALUES ('catalog_version', '2')"), 'must never export local literal catalog_version')
+
+    const remoteD1 = new DatabaseSync(remoteDbPath)
+    remoteD1.exec('PRAGMA foreign_keys = ON')
+    remoteD1.exec(readFileSync(d1InitPath, 'utf8'))
+    remoteD1.prepare("INSERT INTO app_meta(key, value) VALUES ('catalog_version', '50')").run()
+    executeD1Statements(remoteD1, exported.sql)
+    assert.equal(
+      remoteD1.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value,
+      '51',
+      'export-d1.mjs must atomically increment remote D1 catalog_version (50 -> 51) instead of overwriting with local 2',
+    )
+    remoteD1.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+

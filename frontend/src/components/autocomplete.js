@@ -1,106 +1,79 @@
-import { h, isAbortError } from '../lib/dom.js'
-import { icon } from '../lib/icons.js'
-import { highlightParts } from '../lib/highlight.js'
-import { categoryMeta } from '../lib/format.js'
 import { api } from '../api.js'
+import { createRequestScope, h, isAbortError } from '../lib/dom.js'
+import { icon } from '../lib/icons.js'
+import { categoryMeta } from '../lib/format.js'
+import { highlightParts } from '../lib/highlight.js'
 
-let uid = 0
+let instanceCount = 0
 
 /**
- * Search autocomplete: at most six suggestions, highlighted query matches,
- * arrow-key selection, Escape to close, free text still allowed.
- * The caller owns the form and its submit action.
+ * Attach debounced, abortable search suggestions to an input element.
  */
 export function createAutocomplete({
   input,
   host,
-  signal,
   onSelect,
   fetchSuggestions = (q, options) => api.suggest(q, 6, options),
+  signal,
   ariaLabel = '搜索',
 }) {
-  const panelId = `ac-panel-${++uid}`
-  const panel = h('div', {
-    class: 'autocomplete-panel',
-    id: panelId,
-    role: 'listbox',
-    'aria-label': '搜索建议',
-    'aria-hidden': 'true',
-  })
-  panel.inert = true
+  const panelId = `autocomplete-panel-${++instanceCount}`
+  const panel = h('div', { class: 'autocomplete-panel', id: panelId, role: 'listbox', 'aria-label': `${ariaLabel}建议` })
   host.append(panel)
 
-  input.setAttribute('role', 'combobox')
-  if (!input.getAttribute('aria-label')) input.setAttribute('aria-label', ariaLabel)
-  input.setAttribute('aria-autocomplete', 'list')
-  input.setAttribute('aria-expanded', 'false')
-  input.setAttribute('aria-controls', panelId)
-  input.setAttribute('aria-haspopup', 'listbox')
-  input.setAttribute('autocomplete', 'off')
+  Object.entries({
+    role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': panelId, 'aria-haspopup': 'listbox',
+  }).forEach(([k, v]) => input.setAttribute(k, v))
 
   let items = []
-  let activeIndex = -1
   let optionButtons = []
+  let activeIndex = -1
   let isOpen = false
   let loading = false
+  let timer
   let lastQuery = ''
   let loadedQuery = ''
   let composing = false
-  let timer
-  let controller = null
 
-  function setInputExpanded(open) {
-    input.setAttribute('aria-expanded', String(open))
-  }
+  const requests = createRequestScope(signal, () => { clearTimeout(timer); closePanel() })
 
-  function openPanel() {
+  const openPanel = () => {
+    if (isOpen) return
     isOpen = true
     panel.classList.add('is-open')
-    panel.inert = false
-    panel.removeAttribute('aria-hidden')
-    setInputExpanded(true)
+    input.setAttribute('aria-expanded', 'true')
   }
 
-  function cancelPending() {
+  const closePanel = () => {
+    if (!isOpen) return
+    isOpen = false
+    activeIndex = -1
+    panel.classList.remove('is-open')
+    input.setAttribute('aria-expanded', 'false')
+    input.removeAttribute('aria-activedescendant')
+  }
+
+  const cancelPending = () => {
     clearTimeout(timer)
-    controller?.abort()
-    controller = null
+    requests.abort()
     loading = false
   }
 
-  function closePanel() {
-    if (!isOpen) return
-    isOpen = false
-    panel.classList.remove('is-open')
-    panel.inert = true
-    panel.setAttribute('aria-hidden', 'true')
-    setInputExpanded(false)
-    input.removeAttribute('aria-activedescendant')
-    activeIndex = -1
-    optionButtons = []
-  }
-
   function setActive(index) {
-    if (!items.length) {
-      activeIndex = -1
-      input.removeAttribute('aria-activedescendant')
-      return
-    }
-    activeIndex = Math.min(Math.max(index, 0), items.length - 1)
-    optionButtons.forEach((button, candidate) => {
-      const active = candidate === activeIndex
-      button.classList.toggle('is-selected', active)
-      button.setAttribute('aria-selected', String(active))
+    if (!optionButtons.length) { activeIndex = -1; input.removeAttribute('aria-activedescendant'); return }
+    const next = Math.max(0, Math.min(index, optionButtons.length - 1))
+    optionButtons.forEach((btn, i) => {
+      const selected = i === next
+      btn.classList.toggle('is-selected', selected)
+      btn.setAttribute('aria-selected', String(selected))
     })
-    const current = optionButtons[activeIndex]
-    if (!current) return
-    input.setAttribute('aria-activedescendant', current.id)
-    const panelTop = panel.scrollTop
-    const panelBottom = panelTop + panel.clientHeight
-    const itemTop = current.offsetTop
-    const itemBottom = itemTop + current.offsetHeight
-    if (itemTop < panelTop) panel.scrollTop = itemTop
-    else if (itemBottom > panelBottom) panel.scrollTop = itemBottom - panel.clientHeight
+    activeIndex = next
+    const active = optionButtons[next]
+    input.setAttribute('aria-activedescendant', active.id)
+    const top = active.offsetTop
+    const bottom = top + active.offsetHeight
+    if (top < panel.scrollTop) panel.scrollTop = top
+    else if (bottom > panel.scrollTop + panel.clientHeight) panel.scrollTop = bottom - panel.clientHeight
   }
 
   function renderPanel({ initialIndex = -1 } = {}) {
@@ -108,41 +81,23 @@ export function createAutocomplete({
     optionButtons = []
     activeIndex = -1
     input.removeAttribute('aria-activedescendant')
-
     panel.scrollTop = 0
-    if (loading) {
-      panel.append(h('div', { class: 'autocomplete-status' }, '正在搜索…'))
-      return
-    }
-    if (items.length === 0) {
-      panel.append(h('div', { class: 'autocomplete-status' }, '没有匹配项，按 Enter 直接搜索'))
-      return
-    }
 
+    if (loading || !items.length) {
+      panel.append(h('div', { class: 'autocomplete-status' }, loading ? '正在搜索…' : '没有匹配项，按 Enter 直接搜索'))
+      return
+    }
     const query = input.value.trim()
     items.forEach((suggestion, index) => {
-      const label = suggestion.label ?? suggestion.name ?? ''
-      const parts = highlightParts(label, query)
       const labelNode = h('span', { class: 'ac-label' })
-      for (const part of parts) {
-        if (part.match) labelNode.append(h('b', {}, part.text))
-        else labelNode.append(document.createTextNode(part.text))
+      for (const part of highlightParts(suggestion.label ?? suggestion.name ?? '', query)) {
+        labelNode.append(part.match ? h('b', {}, part.text) : document.createTextNode(part.text))
       }
-      const meta = categoryMeta(suggestion.category)
       const button = h('button', {
-        class: 'ac-item',
-        type: 'button',
-        role: 'option',
-        tabindex: '-1',
-        id: `${panelId}-opt-${index}`,
-        'aria-selected': 'false',
-        dataset: { index: String(index) },
-      },
-      icon('search', 13, 'ac-item-icon'),
-      labelNode,
-      h('span', { class: 'ac-meta' }, meta.short),
-      )
-      button.addEventListener('pointerdown', (event) => event.preventDefault())
+        class: 'ac-item', type: 'button', role: 'option', tabindex: '-1',
+        id: `${panelId}-opt-${index}`, 'aria-selected': 'false', dataset: { index: String(index) },
+      }, icon('search', 13, 'ac-item-icon'), labelNode, h('span', { class: 'ac-meta' }, categoryMeta(suggestion.category).short))
+      button.addEventListener('pointerdown', (e) => e.preventDefault())
       button.addEventListener('click', () => choose(suggestion))
       optionButtons.push(button)
       panel.append(button)
@@ -153,77 +108,55 @@ export function createAutocomplete({
   function choose(suggestion) {
     cancelPending()
     input.value = suggestion.value ?? suggestion.label ?? suggestion.name ?? ''
-    const length = input.value.length
+    const len = input.value.length
     closePanel()
     input.focus({ preventScroll: true })
-    try { input.setSelectionRange(length, length) } catch { /* not all input-like controls support selection */ }
+    try { input.setSelectionRange(len, len) } catch { /* unsupported input */ }
     onSelect?.(suggestion)
   }
 
   async function refresh({ openNow = false, initialIndex = -1 } = {}) {
     const query = input.value.trim()
     clearTimeout(timer)
-    controller?.abort()
-    controller = null
     lastQuery = query
     loadedQuery = ''
-
     if (!query) {
+      requests.abort()
       loading = false
       items = []
       closePanel()
       return
     }
-
-    if (openNow) {
-      loading = true
-      renderPanel()
-      openPanel()
-    }
-
-    const local = new AbortController()
-    controller = local
-    const onParentAbort = () => local.abort()
-    if (signal) {
-      if (signal.aborted) local.abort()
-      else signal.addEventListener('abort', onParentAbort, { once: true })
-    }
-
+    if (openNow) { loading = true; renderPanel(); openPanel() }
+    const req = requests.next()
     try {
-      const result = await fetchSuggestions(query, { signal: local.signal })
-      if (local.signal.aborted) return
-      if (input.value.trim() !== query) return
+      const result = await fetchSuggestions(query, { signal: req.signal })
+      if (!req.isCurrent() || input.value.trim() !== query) return
       items = Array.isArray(result?.suggestions) ? result.suggestions.slice(0, 6) : []
       loadedQuery = query
       loading = false
       renderPanel({ initialIndex })
       openPanel()
     } catch (error) {
-      if (isAbortError(error) || local.signal.aborted) return
-      if (input.value.trim() !== query) return
+      if (isAbortError(error) || !req.isCurrent() || input.value.trim() !== query) return
       items = []
       loading = false
       renderPanel()
       openPanel()
     } finally {
-      if (signal) signal.removeEventListener('abort', onParentAbort)
-      if (controller === local) controller = null
+      req.done()
     }
   }
 
-  function scheduleRefresh(delay = 150) {
+  const scheduleRefresh = (delay = 150) => {
     clearTimeout(timer)
     timer = window.setTimeout(() => refresh(), delay)
   }
 
   input.addEventListener('input', () => {
     if (composing) return
-    const query = input.value.trim()
-    if (!query) {
-      clearTimeout(timer)
-      controller?.abort()
-      controller = null
-      loading = false
+    if (!input.value.trim()) {
+      cancelPending()
       items = []
       loadedQuery = ''
       closePanel()
@@ -232,82 +165,52 @@ export function createAutocomplete({
     scheduleRefresh()
   }, { signal })
 
-  input.addEventListener('compositionstart', () => {
-    composing = true
-    clearTimeout(timer)
-  }, { signal })
-
-  input.addEventListener('compositionend', () => {
-    composing = false
-    scheduleRefresh(0)
-  }, { signal })
+  input.addEventListener('compositionstart', () => { composing = true; clearTimeout(timer) }, { signal })
+  input.addEventListener('compositionend', () => { composing = false; scheduleRefresh(0) }, { signal })
 
   input.addEventListener('keydown', (event) => {
     if (event.isComposing) return
-
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
+      const down = event.key === 'ArrowDown'
       if (!isOpen) {
         const query = input.value.trim()
         if (!query) return
         if (loadedQuery === query && items.length > 0 && lastQuery === query) {
-          renderPanel({ initialIndex: event.key === 'ArrowDown' ? 0 : items.length - 1 })
+          renderPanel({ initialIndex: down ? 0 : items.length - 1 })
           openPanel()
         } else {
-          refresh({ openNow: true, initialIndex: event.key === 'ArrowDown' ? 0 : 999 })
+          refresh({ openNow: true, initialIndex: down ? 0 : 999 })
         }
         return
       }
       if (!items.length) return
-      if (activeIndex < 0) {
-        setActive(event.key === 'ArrowDown' ? 0 : items.length - 1)
-      } else {
-        setActive(activeIndex + (event.key === 'ArrowDown' ? 1 : -1))
-      }
+      setActive(activeIndex < 0 ? (down ? 0 : items.length - 1) : activeIndex + (down ? 1 : -1))
       return
     }
-
-    if (event.key === 'Enter') {
-      if (isOpen && activeIndex >= 0 && items[activeIndex]) {
-        event.preventDefault()
-        choose(items[activeIndex])
-      }
-      return
-    }
-
-    if (event.key === 'Escape') {
-      if (isOpen) {
-        event.preventDefault()
-        cancelPending()
-        closePanel()
-      }
-      return
-    }
-
-    if (event.key === 'Tab') {
+    if (event.key === 'Enter' && isOpen && activeIndex >= 0 && items[activeIndex]) {
+      event.preventDefault()
+      choose(items[activeIndex])
+    } else if (event.key === 'Escape' && isOpen) {
+      event.preventDefault()
+      cancelPending()
+      closePanel()
+    } else if (event.key === 'Tab') {
       cancelPending()
       closePanel()
     }
   }, { signal })
 
-  document.addEventListener('pointerdown', (event) => {
-    if (!host.contains(event.target)) {
-      cancelPending()
-      closePanel()
-    }
+  input.addEventListener('focus', () => {
+    const query = input.value.trim()
+    if (!query) return
+    if (loadedQuery === query && items.length > 0) { renderPanel(); openPanel() }
+    else scheduleRefresh(60)
   }, { signal })
 
-  host.addEventListener('submit', () => {
-    cancelPending()
-    closePanel()
-  }, { signal })
+  input.addEventListener('blur', () => { cancelPending(); closePanel() }, { signal })
+  document.addEventListener('pointerdown', (e) => { if (!host.contains(e.target)) { cancelPending(); closePanel() } }, { signal })
+  host.addEventListener('submit', () => { cancelPending(); closePanel() }, { signal })
 
-  if (signal) {
-    signal.addEventListener('abort', () => {
-      clearTimeout(timer)
-      controller?.abort()
-    }, { once: true })
-  }
-
-  return { panel, close: closePanel, refresh }
+  return { close: closePanel, destroy: () => { cancelPending(); closePanel(); panel.remove() } }
 }

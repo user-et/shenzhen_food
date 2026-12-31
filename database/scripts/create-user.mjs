@@ -35,7 +35,7 @@ if (invokedDirectly) {
 
   const store = createCommunityStore(dbPath)
   try {
-    const created = store.createUserWithCode({ displayName: name, role, label, expiresAt })
+    const created = await store.createUserWithCode({ displayName: name, role, label, expiresAt })
     console.log('用户已创建')
     console.log(`  显示名：${created.user.displayName}`)
     console.log(`  角色：${created.user.role}`)

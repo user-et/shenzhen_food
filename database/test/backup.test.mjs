@@ -14,7 +14,7 @@ const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', impor
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
 const activeSourcePath = existsSync(liveSourcePath) ? liveSourcePath : fixturePath
 
-test('backups are consistent, include community & guest data, and pruning keeps recent files', () => {
+test('backups are consistent, include community & guest data, and pruning keeps recent files', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-backup-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const backupDir = join(dir, 'backups')
@@ -22,7 +22,7 @@ test('backups are consistent, include community & guest data, and pruning keeps 
     const built = buildV2Database({ sourcePath: activeSourcePath, dbPath })
     const store = createCommunityStore(dbPath)
     try {
-      store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '备份测试' })
+      await store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '备份测试' })
     } finally {
       store.close()
     }

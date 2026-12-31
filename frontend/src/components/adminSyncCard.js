@@ -1,173 +1,141 @@
 import { api } from '../api.js'
-import { h, isAbortError, setChildren } from '../lib/dom.js'
+import { h, isAbortError } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { formatDateTime } from '../lib/format.js'
-import { formatSyncError, formatSyncSummary, shortHash, syncStatusLabel, syncStatusTone } from '../lib/syncSummary.js'
 import { toast } from '../lib/toast.js'
+import { formatSyncError, formatSyncSummary, shortHash, syncStatusLabel, syncStatusTone } from '../lib/syncSummary.js'
 
-function metaRow(label, value) {
-  if (value === null || value === undefined || value === '') return null
-  return h('li', { class: 'ws-meta-row' },
-    h('span', { class: 'ws-meta-label' }, label),
-    h('span', { class: 'ws-meta-value' }, value),
-  )
-}
+const metaRow = (label, value) => ((value === null || value === undefined || value === '')
+  ? null
+  : h('li', { class: 'ws-meta-row' }, h('span', { class: 'ws-meta-label' }, label), h('span', { class: 'ws-meta-value' }, value)))
 
 /**
- * Admin-only Tencent Docs incremental sync card. Dynamically imported from
- * workspace.js only when user.role === 'admin' so non-admin bundles and the
- * 90 KB initial JS budget stay lean.
+ * Lazy-loaded admin card for Tencent Sheet incremental sync status and triggers.
+ * Imported dynamically from workspace.js only when user.role === 'admin'.
  */
-export function createAdminSyncCard(initialResult, { signal } = {}) {
-  let currentInfo = initialResult?.data ?? null
+export function createAdminSyncCard(initialState = { data: null, error: null }, { signal } = {}) {
+  let status = initialState?.data ?? null
   let busy = false
 
   const panel = h('div', { class: 'ws-sync-panel' })
-  const statusBox = h('p', { class: 'ws-success ws-sync-feedback', role: 'status' })
   const errorBox = h('p', { class: 'ws-error ws-sync-feedback', role: 'alert' })
-  const triggerLabel = h('span', {}, '立即检查并同步')
-  const triggerButton = h('button', {
-    class: 'btn btn-primary',
-    type: 'button',
-    'data-sync-action': 'trigger',
-  }, icon('sparkle', 16), triggerLabel)
-  const refreshButton = h('button', {
-    class: 'btn btn-soft',
-    type: 'button',
-    'data-sync-action': 'refresh',
-  }, icon('clock', 16), '刷新状态')
+  const successBox = h('p', { class: 'ws-success ws-sync-feedback', role: 'status' })
+  const syncBtn = h('button', { class: 'btn btn-primary', type: 'button', dataset: { syncAction: 'trigger' } }, icon('sparkle', 16), '立即检查并同步')
+  const refreshBtn = h('button', { class: 'btn btn-soft', type: 'button', dataset: { syncAction: 'refresh' } }, icon('clock', 15), '刷新状态')
 
-  function syncButtons() {
-    const running = busy || Boolean(currentInfo?.inProgress)
-    triggerButton.disabled = running
-    refreshButton.disabled = busy
-    triggerLabel.textContent = running ? '同步检查中…' : '立即检查并同步'
+  if (initialState?.error) errorBox.textContent = formatSyncError(initialState.error)
+
+  const setButtonsBusy = (next) => {
+    busy = next
+    const running = Boolean(status?.inProgress)
+    syncBtn.disabled = next || running
+    refreshBtn.disabled = next
+    syncBtn.replaceChildren(icon('sparkle', 16), next ? '正在检查并同步…' : (running ? '后台同步中…' : '立即检查并同步'))
   }
 
   function renderPanel() {
-    if (!currentInfo) {
-      setChildren(panel, h('p', { class: 'ws-hint' }, '暂时未能获取同步状态，可点击「刷新状态」重试。'))
-      syncButtons()
+    if (!status) {
+      panel.replaceChildren(h('p', { class: 'ws-hint' }, '尚未获取到同步状态；可点击「刷新状态」重试。'))
+      setButtonsBusy(busy)
       return
     }
-    const status = currentInfo.lastStatus ?? null
-    const inProgress = Boolean(currentInfo.inProgress)
-    const tone = syncStatusTone(status, { inProgress })
-    const summaryText = formatSyncSummary(currentInfo.lastSummary)
-    const envNotes = [
-      currentInfo.r2Configured ? 'R2 快照归档已连接' : '未配置 R2',
-      currentInfo.cookieConfigured ? '已配置文档 Cookie' : '匿名公开读取',
-    ].join(' · ')
+    const tone = syncStatusTone(status.lastStatus, { inProgress: status.inProgress })
+    const summaryText = formatSyncSummary(status.lastSummary)
+    const rows = [
+      metaRow('源文档 ID', status.docId || '默认'),
+      metaRow('自动同步', status.autoSyncEnabled ? '已开启' : '未开启（支持手动触发或 GitHub Actions 定时同步）'),
+      metaRow('最近检查', status.lastCheckedAt ? formatDateTime(status.lastCheckedAt) : '尚未检查'),
+      metaRow('最近同步', status.lastSyncedAt ? formatDateTime(status.lastSyncedAt) : '尚未同步'),
+      metaRow('内容哈希', shortHash(status.sourceContentHash)),
+      summaryText ? metaRow('上次变更', summaryText) : null,
+      status.lastError ? metaRow('上次错误', status.lastError) : null,
+      metaRow('可选能力', [status.r2Configured ? 'R2 备份已配' : 'R2 未配', status.cookieConfigured ? '登录态已配' : '公开只读抓取'].join(' · ')),
+    ].filter(Boolean)
 
-    setChildren(panel,
+    panel.replaceChildren(
       h('div', { class: 'ws-sync-head' },
-        h('span', { class: 'ws-kind' }, `文档 ${currentInfo.docId || '—'}`),
-        h('span', { class: `ws-status ws-status--sync-${tone}`, 'data-sync-status': tone },
-          syncStatusLabel(status, { inProgress })),
+        h('div', { class: 'ws-item-title' },
+          h('span', { class: 'ws-kind' }, '同步状态'),
+          h('span', { class: `ws-status ws-status--sync-${tone}` }, syncStatusLabel(status.lastStatus, { inProgress: status.inProgress })),
+        ),
+        status.lastCheckedAt ? h('span', { class: 'ws-hint' }, `检查于 ${formatDateTime(status.lastCheckedAt)}`) : null,
       ),
-      h('ul', { class: 'ws-meta-list' },
-        metaRow('定时自动同步', currentInfo.autoSyncEnabled ? '已开启' : '未开启（可手动检查或通过 GitHub Actions / Cron 触发）'),
-        metaRow('最近检查', formatDateTime(currentInfo.lastCheckedAt)),
-        metaRow('最近更新', formatDateTime(currentInfo.lastSyncedAt)),
-        metaRow('内容哈希', shortHash(currentInfo.sourceContentHash)),
-        metaRow('最近摘要', summaryText || '—'),
-        metaRow('运行能力', envNotes),
-        currentInfo.lastError ? metaRow('最近错误', currentInfo.lastError) : null,
-      ),
+      h('ul', { class: 'ws-meta-list' }, ...rows),
     )
-    syncButtons()
+    setButtonsBusy(busy)
   }
 
-  async function refreshStatus({ silent = false } = {}) {
-    if (busy) return
-    busy = true
-    if (!silent) {
-      errorBox.textContent = ''
-      statusBox.textContent = ''
-    }
-    syncButtons()
+  const refreshStatus = async ({ silent = false } = {}) => {
     try {
       const next = await api.adminSyncStatus({ signal })
       if (signal?.aborted) return
-      currentInfo = next
-      if (!silent) statusBox.textContent = '同步状态已刷新。'
+      status = next
+      if (!silent) errorBox.textContent = ''
+      renderPanel()
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) return
-      errorBox.textContent = formatSyncError(error)
-    } finally {
-      busy = false
-      if (!signal?.aborted) renderPanel()
+      if (!silent) errorBox.textContent = formatSyncError(error)
     }
   }
 
-  async function triggerSync() {
-    if (busy || currentInfo?.inProgress) return
-    busy = true
+  refreshBtn.addEventListener('click', async () => {
+    if (busy) return
     errorBox.textContent = ''
-    statusBox.textContent = '正在拉取腾讯文档并比对内容哈希…'
-    syncButtons()
+    successBox.textContent = ''
+    setButtonsBusy(true)
+    await refreshStatus()
+    if (!signal?.aborted) setButtonsBusy(false)
+  })
+
+  syncBtn.addEventListener('click', async () => {
+    if (busy || status?.inProgress) return
+    errorBox.textContent = ''
+    successBox.textContent = ''
+    setButtonsBusy(true)
     try {
-      const result = await api.adminTriggerSync({})
+      const result = await api.adminTriggerSync({}, { signal })
       if (signal?.aborted) return
-      const unchanged = result.status === 'unchanged' || result.skipped
-      if (unchanged) {
-        statusBox.textContent = '检查完成：腾讯文档内容未变化（0 次写库）。'
-        toast('腾讯文档内容未变化，无需更新')
+      if (result.status === 'unchanged' || result.skipped) {
+        successBox.textContent = '腾讯文档暂无内容变更，已跳过写入。'
+        toast('源文档无变更，已是最新')
       } else {
-        const summaryText = formatSyncSummary(result.summary)
-        statusBox.textContent = `同步完成：${summaryText || '源数据已增量更新'}。`
+        const diff = formatSyncSummary(result.summary)
+        successBox.textContent = diff ? `增量同步完成：${diff}。` : '增量同步完成。'
         toast('腾讯文档增量同步完成')
       }
-      try {
-        const refreshed = await api.adminSyncStatus({ signal })
-        if (!signal?.aborted) currentInfo = refreshed
-      } catch {
-        currentInfo = {
-          ...(currentInfo ?? {}),
-          docId: result.docId ?? currentInfo?.docId,
-          inProgress: false,
-          sourceContentHash: result.contentHash ?? currentInfo?.sourceContentHash ?? null,
-          lastCheckedAt: result.checkedAt ?? currentInfo?.lastCheckedAt ?? null,
-          lastSyncedAt: result.syncedAt ?? currentInfo?.lastSyncedAt ?? null,
-          lastStatus: result.status ?? currentInfo?.lastStatus ?? null,
-          lastSummary: result.summary ?? currentInfo?.lastSummary ?? null,
-          lastError: null,
-        }
+      status = {
+        ...(status ?? {}),
+        docId: result.docId ?? status?.docId,
+        inProgress: false,
+        sourceContentHash: result.contentHash ?? status?.sourceContentHash,
+        lastCheckedAt: result.checkedAt ?? status?.lastCheckedAt,
+        lastSyncedAt: result.syncedAt ?? status?.lastSyncedAt,
+        lastStatus: result.status ?? 'synced',
+        lastSummary: result.summary ?? status?.lastSummary,
+        lastError: null,
       }
+      renderPanel()
+      await refreshStatus({ silent: true })
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) return
-      const message = formatSyncError(error)
-      statusBox.textContent = ''
-      errorBox.textContent = message
-      toast(message, { tone: 'danger' })
-      if (error?.status === 409) {
-        try {
-          const refreshed = await api.adminSyncStatus({ signal })
-          if (!signal?.aborted) currentInfo = refreshed
-        } catch { /* keep existing status */ }
-      }
+      const msg = formatSyncError(error)
+      errorBox.textContent = msg
+      toast(msg, { tone: 'danger' })
+      await refreshStatus({ silent: true })
     } finally {
-      busy = false
-      if (!signal?.aborted) renderPanel()
+      if (!signal?.aborted) setButtonsBusy(false)
     }
-  }
+  })
 
-  triggerButton.addEventListener('click', () => triggerSync())
-  refreshButton.addEventListener('click', () => refreshStatus())
-
-  if (initialResult?.error) {
-    errorBox.textContent = formatSyncError(initialResult.error)
-  }
   renderPanel()
-
   return h('section', { class: 'detail-card workspace-card', dataset: { adminSync: 'true' } },
     h('div', { class: 'ws-card-head' },
-      h('h2', { class: 'detail-card-title' }, '腾讯文档自动同步'),
-      h('p', { class: 'ws-hint' }, '按内容哈希做增量检测：原表无变更时 0 次写库，有更新时仅写入差异并保留全部社区、审核与游客打卡数据。'),
+      h('h2', { class: 'detail-card-title' }, '腾讯文档同步'),
+      h('p', { class: 'ws-hint' }, '检查原表内容哈希并执行增量同步；无变更零写入，更新时保留全部用户、审核、评价与游客打卡数据。'),
     ),
     panel,
-    h('div', { class: 'ws-sync-actions' }, triggerButton, refreshButton),
-    statusBox,
+    h('div', { class: 'ws-sync-actions' }, syncBtn, refreshBtn),
+    successBox,
     errorBox,
   )
 }

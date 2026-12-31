@@ -1,12 +1,8 @@
 /**
  * Refresh database/source/sheet-data.json from a public Tencent Docs sheet.
  *
- * Usage:
- *   node database/scripts/fetch-sheet.mjs [docId] [outputPath]
- *
- * Public sheets may be readable anonymously. Some documents ignore the `tab`
- * parameter for anonymous readers; each tab response is checked against the
- * requested tab id so a wrong tab is never silently saved as another one.
+ * Thin CLI wrapper over `../lib/sheet-fetch-web.mjs` adding atomic file writes
+ * and partial-failure preservation (`*.partial.json`) for interactive runs.
  */
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -24,17 +20,9 @@ import {
   toPlainRows,
   validateTabResponse,
 } from '../lib/sheet-fetch-web.mjs'
+import { DEFAULT_SOURCE } from './_sqlite.mjs'
 
-export {
-  buildApiUrl,
-  decodeEntities,
-  mergeCookies,
-  parseTabList,
-  toPlainRows,
-  validateTabResponse,
-}
-
-const DEFAULT_OUTPUT = resolve(dirname(fileURLToPath(import.meta.url)), '../source/sheet-data.json')
+export { buildApiUrl, decodeEntities, mergeCookies, parseTabList, toPlainRows, validateTabResponse }
 
 function writeJsonAtomic(target, payload) {
   const temporary = `${target}.${process.pid}.${Date.now()}.tmp`
@@ -47,14 +35,9 @@ function writeJsonAtomic(target, payload) {
   }
 }
 
-/**
- * Fetch all tabs from a Tencent Docs sheet and write a JSON snapshot.
- * On partial tab failures, preserves the existing snapshot and writes
- * `*.partial.json` instead of clobbering the good snapshot.
- */
 export async function fetchSheet(options = {}) {
   const docId = options.docId || DEFAULT_DOC_ID
-  const output = resolve(options.output || DEFAULT_OUTPUT)
+  const output = resolve(options.output || DEFAULT_SOURCE)
   const userCookie = options.cookie ?? process.env.TENCENT_DOCS_COOKIE ?? ''
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const delayMs = options.delayMs ?? 120
@@ -62,13 +45,8 @@ export async function fetchSheet(options = {}) {
   const logger = options.logger ?? console
   const pageUrl = `https://docs.qq.com/sheet/${docId}`
 
-  const pageHeaders = {
-    'User-Agent': DEFAULT_USER_AGENT,
-    Accept: 'text/html',
-    ...(userCookie ? { Cookie: mergeCookies(userCookie) } : {}),
-  }
   const response = await fetchImpl(pageUrl, {
-    headers: pageHeaders,
+    headers: { 'User-Agent': DEFAULT_USER_AGENT, Accept: 'text/html', ...(userCookie ? { Cookie: mergeCookies(userCookie) } : {}) },
     signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) throw new Error(`文档页面请求失败：HTTP ${response.status}`)
@@ -78,9 +56,7 @@ export async function fetchSheet(options = {}) {
   const tabs = parseTabList(html)
   if (!tabs) throw new Error('没有在页面里找到子表列表（文档可能需要登录或结构已变化）')
 
-  logger.log(`文档：${pageUrl}`)
-  logger.log(`子表：${tabs.length} 个`)
-
+  logger.log(`文档：${pageUrl}\n子表：${tabs.length} 个`)
   const sheets = []
   let title = '深圳焚诀'
   let failures = 0
@@ -88,12 +64,7 @@ export async function fetchSheet(options = {}) {
   for (const tab of tabs) {
     try {
       const tabResponse = await fetchImpl(buildApiUrl(docId, tab.id), {
-        headers: {
-          'User-Agent': DEFAULT_USER_AGENT,
-          Accept: '*/*',
-          Referer: `${pageUrl}?tab=${tab.id}`,
-          ...(combinedCookie ? { Cookie: combinedCookie } : {}),
-        },
+        headers: { 'User-Agent': DEFAULT_USER_AGENT, Accept: '*/*', Referer: `${pageUrl}?tab=${tab.id}`, ...(combinedCookie ? { Cookie: combinedCookie } : {}) },
         signal: AbortSignal.timeout(timeoutMs),
       })
       if (!tabResponse.ok) throw new Error(`HTTP ${tabResponse.status}`)
@@ -103,34 +74,17 @@ export async function fetchSheet(options = {}) {
       validateTabResponse(parsed, tab.id)
       if (parsed.title) title = parsed.title
       const rows = toPlainRows(parsed)
-      sheets.push({
-        id: tab.id,
-        name: tab.name,
-        hidden: Boolean(tab.hidden),
-        padSub: parsed.padSub,
-        maxR: parsed.maxR,
-        maxC: parsed.maxC,
-        cells: parsed.grid.size,
-        rows,
-      })
+      sheets.push({ id: tab.id, name: tab.name, hidden: Boolean(tab.hidden), padSub: parsed.padSub, maxR: parsed.maxR, maxC: parsed.maxC, cells: parsed.grid.size, rows })
       logger.log(`  ok  ${tab.name}  cells=${parsed.grid.size} rows=${rows.length} cols=${parsed.maxC + 1}`)
     } catch (error) {
       failures += 1
       sheets.push({ id: tab.id, name: tab.name, hidden: Boolean(tab.hidden), error: error.message })
       logger.error(`  fail ${tab.name}: ${error.message}`)
     }
-    if (delayMs > 0) {
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
-    }
+    if (delayMs > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
   }
 
-  const payload = {
-    title,
-    docId,
-    exportedAt: new Date().toISOString(),
-    tabs,
-    sheets,
-  }
+  const payload = { title, docId, exportedAt: new Date().toISOString(), tabs, sheets }
   mkdirSync(dirname(output), { recursive: true })
   if (failures > 0) {
     const partial = `${output.replace(/\.json$/i, '')}.partial.json`
@@ -145,9 +99,6 @@ export async function fetchSheet(options = {}) {
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
-  const result = await fetchSheet({
-    docId: process.argv[2] || DEFAULT_DOC_ID,
-    output: process.argv[3] || DEFAULT_OUTPUT,
-  })
+  const result = await fetchSheet({ docId: process.argv[2] || DEFAULT_DOC_ID, output: process.argv[3] || DEFAULT_SOURCE })
   if (!result.ok) process.exitCode = 1
 }

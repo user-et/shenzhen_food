@@ -2,74 +2,188 @@
  * Async read-only repository operating on any DbAdapter (Cloudflare D1 or Node SQLite).
  * Zero node:* imports — safe for Cloudflare Workers and Pages Functions.
  *
- * When backed by Node SQLite (`adapter.dataVersion` present), uses upstream's
- * PRAGMA data_version read cache with automatic invalidation on any DB write.
- * On Cloudflare D1 (`adapter.dataVersion === null`), executes directly without PRAGMA.
+ * Backed by the pre-indexed `catalog-cache.mjs` snapshot engine:
+ * - On Node SQLite (`adapter.dataVersion` present): validates freshness on every
+ *   read via synchronous `PRAGMA data_version` + local write counter (~2µs, 0 SQL
+ *   on warm hits, instant invalidation on any local or external DB write).
+ * - On Cloudflare D1 (`adapter.dataVersion === null`): uses an isolate-scoped
+ *   plain-data `CatalogStore` validated via a single PK lookup on
+ *   `app_meta.catalog_version` (bundled into the same `adapter.batch()` RPC as
+ *   personal viewer overlay queries so personalized reads still use 1 D1 RPC).
  */
 import {
-  BASE_CTE,
-  CATEGORIES_SQL,
-  CONTRIBUTOR_COUNT_SQL,
-  COUNT_BASE_CTE,
-  DISTRICTS_SQL,
+  CATALOG_VERSION_QUERY,
+  buildListItemsResult,
+  createCatalogStore,
+  encodeJsonPayload,
+  getBootstrapPayload,
+  getEncodedStatic,
+  getMetaPayload,
+  getOrEncodeDynamic,
+  getRelatedEntries,
+  getShopOptionsList,
+  getStatsPayload,
+  getTipsPayload,
+  invalidateCatalogStore,
+  loadCatalogSnapshot,
+  queryItemDetail,
+  queryRandomItem,
+  querySuggest,
+  queryWarnings,
+  resolveCanonicalShopId,
+  selectListItemsSlice,
+} from './catalog-cache.mjs'
+import {
   QUERY_CHUNK_SIZE,
-  RECENT_ACTIONS_SQL,
-  RECOMMENDATION_SELECT,
-  RECOMMENDERS_SQL,
-  SHOP_OPTIONS_SQL,
-  SHOP_TOTALS_SQL,
-  SORT_SQL,
-  TIPS_LIST_SQL,
-  TOP_CONTRIBUTORS_SQL,
-  TOP_LIKED_SQL,
-  WARNINGS_LIST_SQL,
-  WARNING_TOTALS_SQL,
-  buildListItemsQuery,
-  buildMetaResponse,
-  buildStatsResponse,
-  buildSuggestQuery,
-  buildSuggestionsFromRows,
   chunkArray,
-  filterWarningRows,
-  groupWarnings,
-  matchRecommendations,
   normalizeQuery,
   normalizeViewer,
-  toRecommendation,
-  toRecommendationBrief,
-  toSummary,
-  toWarningReport,
 } from './repository-sql.mjs'
 
-const MAX_READ_CACHE = 128
+function buildItemsCacheKey(params = {}) {
+  const q = normalizeQuery(params.q ?? '')
+  const category = params.category && params.category !== 'all' ? String(params.category) : ''
+  const district = params.district ? String(params.district) : ''
+  const recommender = params.recommender ? String(params.recommender) : ''
+  const sort = typeof params.sort === 'string' ? params.sort : ''
+  const pageSize = Math.min(60, Math.max(1, Number.parseInt(params.pageSize, 10) || 24))
+  const page = Math.max(1, Number.parseInt(params.page, 10) || 1)
+  return `${q}\0${category}\0${district}\0${recommender}\0${sort}\0${page}\0${pageSize}`
+}
+
+function buildCheckinStatements(actorKey, shopIds) {
+  const uniqueIds = [...new Set(shopIds.filter(Boolean))]
+  if (!actorKey || uniqueIds.length === 0) return []
+  return chunkArray(uniqueIds, QUERY_CHUNK_SIZE).map((chunk) => ({
+    sql: `SELECT shop_id FROM shop_checkins WHERE actor_key = ? AND shop_id IN (${chunk.map(() => '?').join(',')})`,
+    params: [actorKey, ...chunk],
+    mode: 'all',
+  }))
+}
+
+function buildViewerVotesStatement(viewer, shopId) {
+  if (!viewer.actorKey) return null
+  if (viewer.userId) {
+    return {
+      sql: `
+        SELECT rv.recommendation_id, rv.value
+        FROM recommendation_votes rv
+        JOIN recommendations r ON r.id = rv.recommendation_id
+        WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
+      `,
+      params: [viewer.userId, shopId],
+      mode: 'all',
+    }
+  }
+  return {
+    sql: `
+      SELECT gv.recommendation_id, gv.value
+      FROM guest_recommendation_votes gv
+      JOIN recommendations r ON r.id = gv.recommendation_id
+      WHERE gv.guest_hash = ? AND r.shop_id = ? AND r.status = 'published'
+    `,
+    params: [viewer.guestHash, shopId],
+    mode: 'all',
+  }
+}
+
+function buildMyReviewStatement(userId, shopId) {
+  return {
+    sql: `
+      SELECT id, content, status, created_at, updated_at
+      FROM shop_reviews
+      WHERE shop_id = ? AND user_id = ?
+    `,
+    params: [shopId, userId],
+    mode: 'all',
+  }
+}
+
+function buildShopReviewsStatement(shopId) {
+  return {
+    sql: `
+      SELECT r.id, r.content, r.created_at, r.updated_at, u.display_name AS user_name
+      FROM shop_reviews r
+      JOIN users u ON u.id = r.user_id
+      WHERE r.shop_id = ? AND r.status = 'visible'
+      ORDER BY r.updated_at DESC, r.id DESC
+      LIMIT 100
+    `,
+    params: [shopId],
+    mode: 'all',
+  }
+}
+
+function mapReviewRows(rows) {
+  return rows.map((review) => ({
+    id: review.id,
+    content: review.content,
+    userName: review.user_name,
+    createdAt: review.created_at,
+    updatedAt: review.updated_at,
+  }))
+}
+
+function mapMyReviewRow(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    content: row.content,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
 
 /**
  * @param {ReturnType<import('./db-adapter.mjs').createD1Adapter>} adapter
+ * @param {{ catalogStore?: ReturnType<typeof createCatalogStore> }} [options]
  */
-export function createAsyncRepository(adapter) {
-  const readCache = new Map()
-  let readCacheVersion = null
+export function createAsyncRepository(adapter, options = {}) {
+  const store = options.catalogStore ?? createCatalogStore()
+  const hasSyncVersion = typeof adapter.dataVersion === 'function'
 
-  async function cachedRead(key, compute) {
-    if (typeof adapter.dataVersion !== 'function') {
-      return compute()
-    }
-    const version = adapter.dataVersion()
-    if (readCacheVersion !== version) {
-      readCache.clear()
-      readCacheVersion = version
-    }
-    const cached = readCache.get(key)
-    if (cached !== undefined) return cached
-    const value = await compute()
-    // Re-check version before caching so a concurrent write mid-await never poisons cache.
-    if (adapter.dataVersion() === version) {
-      if (readCache.size >= MAX_READ_CACHE) {
-        readCache.delete(readCache.keys().next().value)
+  function invalidate() {
+    invalidateCatalogStore(store)
+  }
+
+  async function reloadSnapshot(expectedSyncVersion = null) {
+    const snap = await loadCatalogSnapshot(adapter)
+    if (hasSyncVersion) {
+      const after = adapter.dataVersion()
+      if (expectedSyncVersion === null || after === expectedSyncVersion) {
+        store.version = after
+        store.snapshot = snap
       }
-      readCache.set(key, value)
+    } else {
+      store.version = snap.catalogVersion
+      store.snapshot = snap
     }
-    return value
+    return snap
+  }
+
+  async function ensureSnapshot() {
+    if (hasSyncVersion) {
+      const version = adapter.dataVersion()
+      if (store.snapshot && store.version === version) {
+        return store.snapshot
+      }
+      return reloadSnapshot(version)
+    }
+
+    if (store.snapshot) {
+      const row = await adapter.first(CATALOG_VERSION_QUERY)
+      const remoteVersion = String(row?.value ?? '0:')
+      if (remoteVersion === store.snapshot.catalogVersion) {
+        return store.snapshot
+      }
+    }
+    return reloadSnapshot()
+  }
+
+  function getWarmSnapshotSync() {
+    if (!hasSyncVersion || !store.snapshot) return null
+    return store.version === adapter.dataVersion() ? store.snapshot : null
   }
 
   async function ping() {
@@ -77,524 +191,276 @@ export function createAsyncRepository(adapter) {
     return row?.ok === 1
   }
 
-  async function recommendationsByShop(shopIds) {
-    const result = new Map()
-    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
-    if (uniqueIds.length === 0) return result
-
-    const statements = chunkArray(uniqueIds, QUERY_CHUNK_SIZE).map((chunk) => ({
-      sql: `
-        SELECT ${RECOMMENDATION_SELECT}
-        FROM recommendations
-        WHERE status = 'published' AND shop_id IN (${chunk.map(() => '?').join(',')})
-        ORDER BY sort_order ASC, id ASC
-      `,
-      params: chunk,
-      mode: 'all',
-    }))
-    const batchResults = await adapter.batch(statements)
-    for (const part of batchResults) {
-      for (const row of part.results) {
-        const group = result.get(row.shop_id) ?? []
-        group.push(row)
-        result.set(row.shop_id, group)
-      }
-    }
-    return result
-  }
-
-  async function recommendationVoteCountMap(shopIds) {
-    const result = new Map()
-    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
-    if (uniqueIds.length === 0) return result
-
-    const statements = []
-    for (const chunk of chunkArray(uniqueIds, QUERY_CHUNK_SIZE)) {
-      const placeholders = chunk.map(() => '?').join(',')
-      statements.push(
-        {
-          sql: `
-            SELECT rv.recommendation_id,
-                   SUM(CASE WHEN rv.value = 1 THEN 1 ELSE 0 END) AS likes,
-                   SUM(CASE WHEN rv.value = -1 THEN 1 ELSE 0 END) AS dislikes
-            FROM recommendation_votes rv
-            JOIN recommendations r ON r.id = rv.recommendation_id
-            WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
-            GROUP BY rv.recommendation_id
-          `,
-          params: chunk,
-          mode: 'all',
-        },
-        {
-          sql: `
-            SELECT gv.recommendation_id,
-                   SUM(CASE WHEN gv.value = 1 THEN 1 ELSE 0 END) AS likes,
-                   SUM(CASE WHEN gv.value = -1 THEN 1 ELSE 0 END) AS dislikes
-            FROM guest_recommendation_votes gv
-            JOIN recommendations r ON r.id = gv.recommendation_id
-            WHERE r.status = 'published' AND r.shop_id IN (${placeholders})
-            GROUP BY gv.recommendation_id
-          `,
-          params: chunk,
-          mode: 'all',
-        },
-      )
-    }
-
-    const batchResults = await adapter.batch(statements)
-    for (const part of batchResults) {
-      for (const row of part.results) {
-        const entry = result.get(row.recommendation_id) ?? { likes: 0, dislikes: 0 }
-        entry.likes += Number(row.likes ?? 0)
-        entry.dislikes += Number(row.dislikes ?? 0)
-        result.set(row.recommendation_id, entry)
-      }
-    }
-    return result
-  }
-
-  async function viewerCheckinSet(viewerInput, shopIds) {
+  async function fetchViewerCheckins(viewer, shopIds) {
     const checked = new Set()
-    const viewer = normalizeViewer(viewerInput)
-    const uniqueIds = [...new Set(shopIds.filter(Boolean))]
-    if (!viewer.actorKey || uniqueIds.length === 0) return checked
-
-    const statements = chunkArray(uniqueIds, QUERY_CHUNK_SIZE).map((chunk) => ({
-      sql: `SELECT shop_id FROM shop_checkins WHERE actor_key = ? AND shop_id IN (${chunk.map(() => '?').join(',')})`,
-      params: [viewer.actorKey, ...chunk],
-      mode: 'all',
-    }))
-    const batchResults = await adapter.batch(statements)
-    for (const part of batchResults) {
+    const statements = buildCheckinStatements(viewer.actorKey, shopIds)
+    if (statements.length === 0) return checked
+    const results = await adapter.batch(statements)
+    for (const part of results) {
       for (const row of part.results) checked.add(row.shop_id)
     }
     return checked
   }
 
-  async function viewerRecommendationVotes(viewerInput, shopId) {
-    const votes = new Map()
-    const viewer = normalizeViewer(viewerInput)
-    if (!viewer.actorKey) return votes
+  async function fetchItemOverlay(snapshot, entry, viewer, { includeVersionCheck = false } = {}) {
+    const shopId = entry.shopId
+    const relatedIds = getRelatedEntries(snapshot, entry).map((rel) => rel.shopId)
+    const statements = []
+    let versionIdx = -1
+    let checkinStart = -1
+    let checkinCount = 0
+    let votesIdx = -1
+    let myReviewIdx = -1
+    let reviewsIdx = -1
 
-    const rows = viewer.userId
-      ? await adapter.all(`
-          SELECT rv.recommendation_id, rv.value
-          FROM recommendation_votes rv
-          JOIN recommendations r ON r.id = rv.recommendation_id
-          WHERE rv.user_id = ? AND r.shop_id = ? AND r.status = 'published'
-        `, [viewer.userId, shopId])
-      : await adapter.all(`
-          SELECT gv.recommendation_id, gv.value
-          FROM guest_recommendation_votes gv
-          JOIN recommendations r ON r.id = gv.recommendation_id
-          WHERE gv.guest_hash = ? AND r.shop_id = ? AND r.status = 'published'
-        `, [viewer.guestHash, shopId])
+    if (includeVersionCheck) {
+      versionIdx = statements.length
+      statements.push({ sql: CATALOG_VERSION_QUERY, params: [], mode: 'all' })
+    }
+    if (viewer.actorKey) {
+      const checkinStmts = buildCheckinStatements(viewer.actorKey, [shopId, ...relatedIds])
+      checkinStart = statements.length
+      checkinCount = checkinStmts.length
+      statements.push(...checkinStmts)
 
-    for (const row of rows) votes.set(row.recommendation_id, row.value)
-    return votes
+      const votesStmt = buildViewerVotesStatement(viewer, shopId)
+      if (votesStmt) {
+        votesIdx = statements.length
+        statements.push(votesStmt)
+      }
+    }
+    if (viewer.userId) {
+      myReviewIdx = statements.length
+      statements.push(buildMyReviewStatement(viewer.userId, shopId))
+    }
+    if (snapshot.reviewsOverflow) {
+      reviewsIdx = statements.length
+      statements.push(buildShopReviewsStatement(shopId))
+    }
+
+    if (statements.length === 0) {
+      return { stale: false, overlay: {} }
+    }
+
+    const batchResults = await adapter.batch(statements)
+    if (versionIdx >= 0) {
+      const remoteVersion = String(batchResults[versionIdx].results[0]?.value ?? '0:')
+      if (remoteVersion !== snapshot.catalogVersion) {
+        return { stale: true, overlay: null }
+      }
+    }
+
+    const checkedShops = new Set()
+    if (checkinStart >= 0) {
+      for (let i = 0; i < checkinCount; i += 1) {
+        for (const row of batchResults[checkinStart + i].results) {
+          checkedShops.add(row.shop_id)
+        }
+      }
+    }
+    const viewerVotes = new Map()
+    if (votesIdx >= 0) {
+      for (const row of batchResults[votesIdx].results) {
+        viewerVotes.set(row.recommendation_id, row.value)
+      }
+    }
+    const myReview = myReviewIdx >= 0 ? mapMyReviewRow(batchResults[myReviewIdx].results[0] ?? null) : null
+    const overrideReviews = reviewsIdx >= 0 ? mapReviewRows(batchResults[reviewsIdx].results) : null
+
+    return {
+      stale: false,
+      overlay: { checkedShops, viewerVotes, myReview, overrideReviews },
+    }
   }
 
   async function listItems(params = {}, viewerInput = null) {
     const viewer = normalizeViewer(viewerInput)
-    const cacheKey = `items:${viewer.actorKey ?? ''}:${JSON.stringify(params ?? {})}`
-    return cachedRead(cacheKey, () => listItemsUncached(params, viewer))
-  }
-
-  async function listItemsUncached(params = {}, viewer = { userId: null, guestHash: null, actorKey: null }) {
-    const { q, where, values, sort, pageSize, requestedPage } = buildListItemsQuery(params)
-    const totalRow = await adapter.first(`${COUNT_BASE_CTE} SELECT COUNT(*) AS n FROM base ${where}`, values)
-    const total = Number(totalRow?.n ?? 0)
-    const totalPages = Math.ceil(total / pageSize)
-    const page = Math.min(requestedPage, Math.max(1, totalPages))
-    const offset = (page - 1) * pageSize
-
-    const rows = await adapter.all(`
-      ${BASE_CTE}
-      SELECT * FROM base
-      ${where}
-      ORDER BY ${sort}
-      LIMIT ? OFFSET ?
-    `, [...values, pageSize, offset])
-
-    const shopIds = rows.map((row) => row.shop_id)
-    const [recsByShop, recVotes, checkedShops] = await Promise.all([
-      recommendationsByShop(shopIds),
-      recommendationVoteCountMap(shopIds),
-      viewerCheckinSet(viewer, shopIds),
-    ])
-
-    return {
-      items: rows.map((row) => {
-        const recs = recsByShop.get(row.shop_id) ?? []
-        const matches = q ? matchRecommendations(recs, q, row) : []
-        return toSummary(row, {
-          checkedIn: checkedShops.has(row.shop_id),
-          recommendations: recs.map((rec) => toRecommendationBrief(rec, {
-            siteLikes: recVotes.get(rec.id)?.likes ?? 0,
-            siteDislikes: recVotes.get(rec.id)?.dislikes ?? 0,
-          })),
-          matchedRecommendationIds: matches.map((rec) => rec.id),
-        })
-      }),
-      total,
-      page,
-      pageSize,
-      totalPages,
+    if (!viewer.actorKey) {
+      const snapshot = await ensureSnapshot()
+      return buildListItemsResult(selectListItemsSlice(snapshot, params), null)
     }
+
+    if (!hasSyncVersion && store.snapshot) {
+      const cachedSnap = store.snapshot
+      const selection = selectListItemsSlice(cachedSnap, params)
+      const shopIds = selection.slice.map((entry) => entry.shopId)
+      const checkinStmts = buildCheckinStatements(viewer.actorKey, shopIds)
+      const batchResults = await adapter.batch([
+        { sql: CATALOG_VERSION_QUERY, params: [], mode: 'all' },
+        ...checkinStmts,
+      ])
+      const remoteVersion = String(batchResults[0].results[0]?.value ?? '0:')
+      if (remoteVersion === cachedSnap.catalogVersion) {
+        const checkedShops = new Set()
+        for (let i = 1; i < batchResults.length; i += 1) {
+          for (const row of batchResults[i].results) checkedShops.add(row.shop_id)
+        }
+        return buildListItemsResult(selection, checkedShops)
+      }
+      const freshSnap = await reloadSnapshot()
+      const freshSelection = selectListItemsSlice(freshSnap, params)
+      const checkedShops = await fetchViewerCheckins(viewer, freshSelection.slice.map((entry) => entry.shopId))
+      return buildListItemsResult(freshSelection, checkedShops)
+    }
+
+    const snapshot = await ensureSnapshot()
+    const selection = selectListItemsSlice(snapshot, params)
+    const checkedShops = await fetchViewerCheckins(viewer, selection.slice.map((entry) => entry.shopId))
+    return buildListItemsResult(selection, checkedShops)
   }
 
   async function randomItem(params = {}) {
-    const category = String(params.category ?? '').trim()
-    const district = String(params.district ?? '').trim()
-    const exclude = String(params.exclude ?? '').trim()
-    const baseConditions = []
-    const baseValues = []
-    if (category && category !== 'all') {
-      baseConditions.push('category = ?')
-      baseValues.push(category)
-    }
-    if (district) {
-      baseConditions.push('district = ?')
-      baseValues.push(district)
-    }
+    const snapshot = await ensureSnapshot()
+    return queryRandomItem(snapshot, params)
+  }
 
-    async function pick(withExclude) {
-      const conditions = [...baseConditions]
-      const values = [...baseValues]
-      if (withExclude && exclude) {
-        conditions.push('shop_id <> ?')
-        values.push(exclude)
-      }
-      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-      const row = await adapter.first(`${BASE_CTE} SELECT * FROM base ${where} ORDER BY RANDOM() LIMIT 1`, values)
-      if (!row) return null
-      return toSummary(row, { primaryRecommendationId: row.recommendation_id })
-    }
-
-    const item = (await pick(true)) ?? (await pick(false))
-    return { item }
+  function tryRandomItemSync(params = {}) {
+    const snapshot = getWarmSnapshotSync()
+    if (!snapshot) return { hit: false, value: null }
+    return { hit: true, value: queryRandomItem(snapshot, params) }
   }
 
   async function listShopOptions() {
-    return cachedRead('shop-options', async () => {
-      const rows = await adapter.all(SHOP_OPTIONS_SQL)
-      return rows.map((row) => ({ ...row }))
-    })
+    const snapshot = await ensureSnapshot()
+    return getShopOptionsList(snapshot)
   }
 
   async function getItem(id, viewerInput = null) {
     const viewer = normalizeViewer(viewerInput)
-    const cacheKey = `item:${id}:${viewer.actorKey ?? ''}`
-    return cachedRead(cacheKey, () => getItemUncached(id, viewer))
-  }
 
-  async function getItemUncached(id, viewer = { userId: null, guestHash: null, actorKey: null }) {
-    const byRecommendation = await adapter.first(
-      "SELECT shop_id FROM recommendations WHERE id = ? AND status = 'published'",
-      [id],
-    )
-    let shopId = byRecommendation?.shop_id ?? id
-    for (let depth = 0; depth < 8; depth += 1) {
-      const merged = await adapter.first(
-        "SELECT merged_into FROM shops WHERE id = ? AND status = 'merged'",
-        [shopId],
-      )
-      if (!merged?.merged_into) break
-      shopId = merged.merged_into
-    }
-
-    const detailStatements = [
-      { sql: `${BASE_CTE} SELECT * FROM base WHERE shop_id = ?`, params: [shopId], mode: 'all' },
-      {
-        sql: `
-          SELECT ${RECOMMENDATION_SELECT}
-          FROM recommendations
-          WHERE shop_id = ? AND status = 'published'
-          ORDER BY sort_order ASC, id ASC
-        `,
-        params: [shopId],
-        mode: 'all',
-      },
-      {
-        sql: `
-          SELECT id, target_kind, shop_id, target_label, target_normalized,
-                 name, normalized_name, address, avoid_dishes, reporter_name,
-                 image, feedback, extra, source_row
-          FROM reports
-          WHERE shop_id = ? AND status = 'published'
-          ORDER BY source_row ASC, id ASC
-        `,
-        params: [shopId],
-        mode: 'all',
-      },
-      {
-        sql: `
-          SELECT r.id, r.content, r.created_at, r.updated_at, u.display_name AS user_name
-          FROM shop_reviews r
-          JOIN users u ON u.id = r.user_id
-          WHERE r.shop_id = ? AND r.status = 'visible'
-          ORDER BY r.updated_at DESC, r.id DESC
-          LIMIT 100
-        `,
-        params: [shopId],
-        mode: 'all',
-      },
-      {
-        sql: `
-          SELECT sr.id, sr.content, sr.recommendation_id, sr.author_name, sr.created_at,
-                 u.display_name AS user_name, r.sort_order AS recommendation_sort
-          FROM source_reviews sr
-          JOIN users u ON u.id = sr.user_id
-          JOIN recommendations r ON r.id = sr.recommendation_id
-          WHERE sr.shop_id = ? AND r.status = 'published'
-          ORDER BY r.sort_order ASC, sr.id ASC
-        `,
-        params: [shopId],
-        mode: 'all',
-      },
-    ]
-
-    if (viewer.userId) {
-      detailStatements.push({
-        sql: `
-          SELECT id, content, status, created_at, updated_at
-          FROM shop_reviews
-          WHERE shop_id = ? AND user_id = ?
-        `,
-        params: [shopId, viewer.userId],
-        mode: 'all',
-      })
-    }
-
-    const detailResults = await adapter.batch(detailStatements)
-    const row = detailResults[0].results[0]
-    if (!row) return null
-
-    const recRows = detailResults[1].results
-    const reportRows = detailResults[2].results
-    const reviewRows = detailResults[3].results
-    const sourceReviewRows = detailResults[4].results
-    const myReviewRow = viewer.userId ? (detailResults[5]?.results[0] ?? null) : null
-
-    const relatedConditions = ['shop_id <> ?', 'category = ?']
-    const relatedValues = [shopId, row.category]
-    if (row.district) {
-      relatedConditions.push('district = ?')
-      relatedValues.push(row.district)
-    }
-
-    const [relatedRows, recVotes, viewerVotes] = await Promise.all([
-      adapter.all(`
-        ${BASE_CTE}
-        SELECT * FROM base
-        WHERE ${relatedConditions.join(' AND ')}
-        ORDER BY ${SORT_SQL.default}
-        LIMIT 4
-      `, relatedValues),
-      recommendationVoteCountMap([shopId]),
-      viewerRecommendationVotes(viewer, shopId),
-    ])
-
-    const checkedShops = await viewerCheckinSet(viewer, [shopId, ...relatedRows.map((r) => r.shop_id)])
-
-    const recommendations = recRows.map((rec) => toRecommendation(rec, {
-      siteLikes: recVotes.get(rec.id)?.likes ?? 0,
-      siteDislikes: recVotes.get(rec.id)?.dislikes ?? 0,
-      myVote: viewerVotes.get(rec.id) ?? 0,
-    }))
-
-    const summary = toSummary(row, { checkedIn: checkedShops.has(shopId) })
-    const primary = recommendations[0] ?? null
-    const item = {
-      ...summary,
-      notes: primary?.notes ?? [],
-      goodNotes: primary?.goodNotes ?? [],
-      badNotes: primary?.badNotes ?? [],
-      extraNotes: primary?.extraNotes ?? [],
-      likesBreakdown: {
-        sheet: recommendations.reduce((sum, rec) => sum + rec.likesBreakdown.sheet, 0),
-        actionLog: recommendations.reduce((sum, rec) => sum + rec.likesBreakdown.actionLog, 0),
-        site: row.site_like_count ?? 0,
-      },
-    }
-
-    const reviews = reviewRows.map((review) => ({
-      id: review.id,
-      content: review.content,
-      userName: review.user_name,
-      createdAt: review.created_at,
-      updatedAt: review.updated_at,
-    }))
-
-    const myReview = myReviewRow
-      ? {
-          id: myReviewRow.id,
-          content: myReviewRow.content,
-          status: myReviewRow.status,
-          createdAt: myReviewRow.created_at,
-          updatedAt: myReviewRow.updated_at,
+    if (!hasSyncVersion && store.snapshot && viewer.actorKey) {
+      const cachedSnap = store.snapshot
+      const shopId = resolveCanonicalShopId(cachedSnap, id)
+      const entry = cachedSnap.shopsById.get(shopId)
+      if (entry) {
+        const { stale, overlay } = await fetchItemOverlay(cachedSnap, entry, viewer, { includeVersionCheck: true })
+        if (!stale) {
+          return queryItemDetail(cachedSnap, shopId, overlay)
         }
-      : null
-
-    const sourceReviews = sourceReviewRows.map((review) => ({
-      id: review.id,
-      content: review.content,
-      recommendationId: review.recommendation_id,
-      userName: review.user_name,
-      authorName: review.author_name,
-      createdAt: review.created_at,
-    }))
-
-    return {
-      item,
-      warnings: reportRows.map(toWarningReport),
-      recommendations,
-      related: relatedRows.map((relatedRow) => toSummary(relatedRow, {
-        checkedIn: checkedShops.has(relatedRow.shop_id),
-      })),
-      reviews,
-      myReview,
-      sourceReviews,
+        const freshSnap = await reloadSnapshot()
+        const freshShopId = resolveCanonicalShopId(freshSnap, id)
+        const freshEntry = freshSnap.shopsById.get(freshShopId)
+        if (!freshEntry) return null
+        const freshOverlay = await fetchItemOverlay(freshSnap, freshEntry, viewer)
+        return queryItemDetail(freshSnap, freshShopId, freshOverlay.overlay)
+      }
     }
+
+    const snapshot = await ensureSnapshot()
+    const shopId = resolveCanonicalShopId(snapshot, id)
+    const entry = snapshot.shopsById.get(shopId)
+    if (!entry) return null
+
+    if (!viewer.actorKey && !snapshot.reviewsOverflow) {
+      return queryItemDetail(snapshot, shopId)
+    }
+
+    const { overlay } = await fetchItemOverlay(snapshot, entry, viewer)
+    return queryItemDetail(snapshot, shopId, overlay)
   }
 
   async function suggest(q, limit = 6) {
-    return cachedRead(`suggest:${normalizeQuery(q)}:${limit ?? 6}`, async () => {
-      const built = buildSuggestQuery(q, limit)
-      if (!built) return { suggestions: [] }
-      const rows = await adapter.all(built.sql, built.params)
-      const recsByShop = await recommendationsByShop(rows.map((row) => row.shop_id))
-      return { suggestions: buildSuggestionsFromRows(rows, recsByShop, built.query, built.size) }
-    })
+    const snapshot = await ensureSnapshot()
+    return querySuggest(snapshot, q, limit)
   }
 
   async function listWarnings(q = '') {
-    return cachedRead(`warnings:${normalizeQuery(q)}`, async () => {
-      const rows = await adapter.all(WARNINGS_LIST_SQL)
-      const filtered = filterWarningRows(rows, q)
-      const groups = groupWarnings(filtered)
-      return {
-        groups,
-        totalReports: filtered.length,
-        totalGroups: groups.length,
-      }
-    })
+    const snapshot = await ensureSnapshot()
+    return queryWarnings(snapshot, q)
   }
 
   async function listTips() {
-    return cachedRead('tips', async () => {
-      const rows = await adapter.all(TIPS_LIST_SQL)
-      const tips = rows.map((row) => ({
-        id: row.id,
-        sourceRow: row.source_row,
-        method: row.method || '',
-        name: row.name,
-        icon: row.icon || '',
-        example: row.example || '',
-        description: row.description || '',
-      }))
-      return { tips, total: tips.length }
-    })
+    const snapshot = await ensureSnapshot()
+    return getTipsPayload(snapshot)
   }
 
   async function getMeta() {
-    return cachedRead('meta', async () => {
-      const [
-        metaBatch,
-        shopTotalsBatch,
-        warningTotalsBatch,
-        tipsBatch,
-        contributorsBatch,
-        categoriesBatch,
-        districtsBatch,
-        tabsBatch,
-        recommendersBatch,
-      ] = await adapter.batch([
-        { sql: 'SELECT key, value FROM app_meta', mode: 'all' },
-        { sql: SHOP_TOTALS_SQL, mode: 'all' },
-        { sql: WARNING_TOTALS_SQL, mode: 'all' },
-        { sql: 'SELECT COUNT(*) AS n FROM tips', mode: 'all' },
-        { sql: CONTRIBUTOR_COUNT_SQL, mode: 'all' },
-        { sql: CATEGORIES_SQL, mode: 'all' },
-        { sql: DISTRICTS_SQL, mode: 'all' },
-        { sql: 'SELECT id, name, kind, cells, rows FROM source_tabs ORDER BY rowid ASC', mode: 'all' },
-        { sql: RECOMMENDERS_SQL, mode: 'all' },
-      ])
-
-      const metaMap = Object.fromEntries(metaBatch.results.map((row) => [row.key, row.value]))
-      return buildMetaResponse({
-        metaMap,
-        shopTotals: shopTotalsBatch.results[0],
-        warningTotals: warningTotalsBatch.results[0],
-        tipsCount: Number(tipsBatch.results[0]?.n ?? 0),
-        contributorTotal: Number(contributorsBatch.results[0]?.n ?? 0),
-        categoryRows: categoriesBatch.results,
-        districtRows: districtsBatch.results,
-        tabs: tabsBatch.results,
-        recommenders: recommendersBatch.results,
-      })
-    })
+    const snapshot = await ensureSnapshot()
+    return getMetaPayload(snapshot)
   }
 
   async function getStats() {
-    return cachedRead('stats', async () => {
-      const [
-        metaBatch,
-        aboutBatch,
-        shopTotalsBatch,
-        warningTotalsBatch,
-        contributorsBatch,
-        tipsBatch,
-        actionsCountBatch,
-        categoriesBatch,
-        districtsBatch,
-        topContributorsBatch,
-        topLikedBatch,
-        recentActionsBatch,
-      ] = await adapter.batch([
-        { sql: 'SELECT key, value FROM app_meta', mode: 'all' },
-        { sql: 'SELECT kind, position, payload FROM about_notes ORDER BY kind, position', mode: 'all' },
-        { sql: SHOP_TOTALS_SQL, mode: 'all' },
-        { sql: WARNING_TOTALS_SQL, mode: 'all' },
-        { sql: CONTRIBUTOR_COUNT_SQL, mode: 'all' },
-        { sql: 'SELECT COUNT(*) AS n FROM tips', mode: 'all' },
-        { sql: 'SELECT COUNT(*) AS n FROM actions', mode: 'all' },
-        { sql: CATEGORIES_SQL, mode: 'all' },
-        { sql: DISTRICTS_SQL, mode: 'all' },
-        { sql: TOP_CONTRIBUTORS_SQL, mode: 'all' },
-        { sql: TOP_LIKED_SQL, mode: 'all' },
-        { sql: RECENT_ACTIONS_SQL, mode: 'all' },
-      ])
+    const snapshot = await ensureSnapshot()
+    return getStatsPayload(snapshot)
+  }
 
-      const metaMap = Object.fromEntries(metaBatch.results.map((row) => [row.key, row.value]))
-      return buildStatsResponse({
-        metaMap,
-        aboutRows: aboutBatch.results,
-        shopTotals: shopTotalsBatch.results[0],
-        warningTotals: warningTotalsBatch.results[0],
-        contributorTotal: Number(contributorsBatch.results[0]?.n ?? 0),
-        tipsCount: Number(tipsBatch.results[0]?.n ?? 0),
-        actionsCount: Number(actionsCountBatch.results[0]?.n ?? 0),
-        categoryRows: categoriesBatch.results,
-        districtRows: districtsBatch.results,
-        topContributors: topContributorsBatch.results,
-        topLikedRows: topLikedBatch.results,
-        recentActionRows: recentActionsBatch.results,
-      })
-    })
+  async function getBootstrap() {
+    const snapshot = await ensureSnapshot()
+    return getBootstrapPayload(snapshot)
+  }
+
+  function resolveEncodedFromSnapshot(snapshot, kind, param) {
+    switch (kind) {
+      case 'meta':
+      case 'stats':
+      case 'tips':
+      case 'bootstrap':
+      case 'shopOptions':
+        return getEncodedStatic(snapshot, kind)
+      case 'warnings': {
+        const normQ = normalizeQuery(param ?? '')
+        if (!normQ) return getEncodedStatic(snapshot, 'warnings')
+        return getOrEncodeDynamic(snapshot, `warnings:${normQ}`, () => queryWarnings(snapshot, param))
+      }
+      case 'items': {
+        const key = `items:${buildItemsCacheKey(param)}`
+        return getOrEncodeDynamic(snapshot, key, () => buildListItemsResult(selectListItemsSlice(snapshot, param), null))
+      }
+      case 'suggest': {
+        const normQ = normalizeQuery(param?.q ?? '')
+        const lim = Math.min(10, Math.max(1, Number.parseInt(param?.limit, 10) || 6))
+        const key = `suggest:${normQ}:${lim}`
+        return getOrEncodeDynamic(snapshot, key, () => querySuggest(snapshot, param?.q ?? '', lim))
+      }
+      case 'item': {
+        if (snapshot.reviewsOverflow) return undefined
+        const shopId = resolveCanonicalShopId(snapshot, param)
+        if (!snapshot.shopsById.has(shopId)) return null
+        return getOrEncodeDynamic(snapshot, `item:${shopId}`, () => queryItemDetail(snapshot, shopId))
+      }
+      default:
+        return undefined
+    }
+  }
+
+  function tryGetEncodedPublicSync(kind, param = null) {
+    const snapshot = getWarmSnapshotSync()
+    if (!snapshot) return { hit: false, encoded: null }
+    const encoded = resolveEncodedFromSnapshot(snapshot, kind, param)
+    if (encoded === undefined) return { hit: false, encoded: null }
+    return { hit: true, encoded }
+  }
+
+  async function getEncodedPublic(kind, param = null) {
+    const snapshot = await ensureSnapshot()
+    const encoded = resolveEncodedFromSnapshot(snapshot, kind, param)
+    if (encoded !== undefined) return encoded
+    if (kind === 'item') {
+      const detail = await getItem(param, null)
+      return detail ? encodeJsonPayload(detail) : null
+    }
+    return null
   }
 
   return {
-    close: () => adapter.close(),
+    close: () => {
+      invalidate()
+      adapter.close()
+    },
+    invalidate,
     ping,
     listItems,
     randomItem,
+    tryRandomItemSync,
     getItem,
     listShopOptions,
     getMeta,
     getStats,
+    getBootstrap,
     suggest,
     listWarnings,
     listTips,
+    tryGetEncodedPublicSync,
+    getEncodedPublic,
   }
 }

@@ -1,42 +1,36 @@
 import { api } from '../api.js'
-import { h, isAbortError, prefersReducedMotion, setChildren } from '../lib/dom.js'
-import { icon } from '../lib/icons.js'
-import { CATEGORY_KEYS, CATEGORY_META, formatNumber } from '../lib/format.js'
+import { createRequestScope, h, isAbortError, prefersReducedMotion, scrollIntoViewSmooth, setChildren } from '../lib/dom.js'
+import { CATEGORY_META, formatNumber } from '../lib/format.js'
 import { buildExploreQuery, parseExploreSearch } from '../lib/exploreState.js'
+import { subpageHead } from '../lib/page.js'
 import { placeCard } from '../components/placeCard.js'
-import { createPager } from '../components/pager.js'
 import { createSegmented } from '../components/segmented.js'
 import { createViewToggle } from '../components/viewToggle.js'
+import { createPager } from '../components/pager.js'
 import { createAutocomplete } from '../components/autocomplete.js'
-import { emptyState, errorState, skeletonCards } from '../components/states.js'
+import { createSearchBox } from '../components/searchBox.js'
+import { skeletonCards, emptyState, errorState } from '../components/states.js'
 
+const CATEGORY_KEYS = Object.keys(CATEGORY_META)
 const PAGE_SIZE = 24
+const SORT_OPTIONS = [
+  ['default', '默认排序'],
+  ['praise', '夯最多'],
+  ['likes', '点赞最多'],
+  ['feedback', '反馈最多'],
+  ['criticism', '拉最多'],
+  ['name', '按名称'],
+]
 
 export function render(container, ctx) {
   const state = parseExploreSearch(ctx.search)
-  const pageRoot = h('div', { class: 'page container page--explore' })
-  container.append(pageRoot)
-
   const media = window.matchMedia('(max-width: 720px)')
   const effectiveView = () => (media.matches ? 'list' : state.view)
 
-  const pageHead = h('header', { class: 'subpage-head' },
-    h('p', { class: 'eyebrow' }, '美食检索'),
-    h('h1', {}, '找一家今天想吃的'),
-    h('p', { class: 'page-lead' }, '搜店名、菜名、地址或推荐人；按区域、板块和互动数据筛选。数据来自群友共创快照。'),
-  )
+  const pageRoot = h('div', { class: 'page container page--explore' })
+  container.append(pageRoot)
 
-  const input = h('input', {
-    type: 'search',
-    name: 'q',
-    value: state.q,
-    placeholder: '搜店名、菜名、地址，比如「潮汕牛肉」',
-    'aria-label': '搜索深圳美食',
-    enterkeyhint: 'search',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  })
-  function applySearch(raw, { scroll = true } = {}) {
+  const applySearch = (raw, { scroll = true } = {}) => {
     const q = String(raw ?? '').trim()
     if (q === state.q) return
     state.q = q
@@ -45,36 +39,24 @@ export function render(container, ctx) {
     fetchItems({ scroll })
   }
 
-  const searchForm = h('form', { class: 'search-box search-box--toolbar', role: 'search', onsubmit: (event) => {
-    event.preventDefault()
-    applySearch(input.value, { scroll: true })
-  } },
-  h('div', { class: 'search-field' },
-    icon('search', 18, 'search-leading'),
-    input,
-    h('button', { class: 'search-submit', type: 'submit' }, icon('search', 16), h('span', {}, '搜索')),
-  ))
-  input.addEventListener('search', () => {
-    if (input.value.trim() === '' && state.q !== '') {
-      applySearch('', { scroll: false })
-    }
-  }, { signal: ctx.signal })
+  const { form: searchForm, input } = createSearchBox({
+    variant: 'toolbar',
+    value: state.q,
+    placeholder: '搜店名、菜名、地址或推荐人',
+    onSubmit: (value) => applySearch(value, { scroll: true }),
+    onClear: () => { if (state.q !== '') applySearch('', { scroll: false }) },
+    signal: ctx.signal,
+  })
   createAutocomplete({
     input,
     host: searchForm,
     signal: ctx.signal,
     ariaLabel: '搜索深圳美食',
-    onSelect: (suggestion) => {
-      applySearch(suggestion.value ?? suggestion.label ?? suggestion.name ?? input.value, { scroll: true })
-    },
+    onSelect: (s) => applySearch(s.value ?? s.label ?? s.name ?? input.value, { scroll: true }),
   })
 
-  const segmentOptions = [
-    { value: 'all', label: '全部' },
-    ...CATEGORY_KEYS.map((key) => ({ value: key, label: CATEGORY_META[key].short })),
-  ]
   const segmented = createSegmented({
-    options: segmentOptions,
+    options: [{ value: 'all', label: '全部' }, ...CATEGORY_KEYS.map((key) => ({ value: key, label: CATEGORY_META[key].short }))],
     value: state.category,
     ariaLabel: '内容分类',
     signal: ctx.signal,
@@ -89,15 +71,9 @@ export function render(container, ctx) {
     },
   })
 
-  const sortSelect = h('select', { class: 'select', 'aria-label': '排序方式' },
-    h('option', { value: 'default' }, '默认排序'),
-    h('option', { value: 'praise' }, '夯最多'),
-    h('option', { value: 'likes' }, '点赞最多'),
-    h('option', { value: 'feedback' }, '反馈最多'),
-    h('option', { value: 'criticism' }, '拉最多'),
-    h('option', { value: 'name' }, '按名称'),
+  const sortSelect = h('select', { class: 'select', 'aria-label': '排序方式', value: state.sort },
+    ...SORT_OPTIONS.map(([value, label]) => h('option', { value }, label)),
   )
-  sortSelect.value = state.sort
   sortSelect.addEventListener('change', () => {
     state.sort = sortSelect.value
     state.page = 1
@@ -107,69 +83,37 @@ export function render(container, ctx) {
 
   const viewToggle = createViewToggle({
     value: state.view,
-    onChange: (value) => {
-      state.view = value
-      updateUrl()
-      applyView()
-    },
+    onChange: (value) => { state.view = value; updateUrl(); applyView() },
   })
 
   const districtChipRow = h('div', { class: 'chip-row', role: 'group', 'aria-label': '区域筛选' })
-  const districtFilter = h('div', { class: 'filter-block' },
-    h('span', { class: 'filter-label' }, '区域'),
-    districtChipRow,
-  )
-
+  const districtFilter = h('div', { class: 'filter-block' }, h('span', { class: 'filter-label' }, '区域'), districtChipRow)
   const resultsRegion = h('div', { class: 'results-region' })
 
   const controls = h('div', { class: 'explore-controls' },
     h('div', { class: 'explore-control-row' },
       h('div', { class: 'segmented-wrap' }, segmented.element),
       h('div', { class: 'explore-actions' },
-        h('label', { class: 'select-field' },
-          h('span', { class: 'filter-label' }, '排序'),
-          sortSelect,
-        ),
+        h('label', { class: 'select-field' }, h('span', { class: 'filter-label' }, '排序'), sortSelect),
         viewToggle.element,
       ),
     ),
     districtFilter,
   )
 
-  pageRoot.append(pageHead, searchForm, controls, resultsRegion)
+  pageRoot.append(subpageHead('美食检索', '找一家靠谱的店'), searchForm, controls, resultsRegion)
   updateDistrictVisibility()
 
   let meta = null
   let hasRendered = false
-  let listController = null
-  let cleanupListAbort = null
-  let requestSeq = 0
   let skeletonTimer
+  const requests = createRequestScope(ctx.signal, () => clearTimeout(skeletonTimer))
 
-  ctx.signal.addEventListener('abort', () => {
-    clearTimeout(skeletonTimer)
-    cleanupListAbort?.()
-    cleanupListAbort = null
-    listController?.abort()
-  }, { once: true })
-
-  function urlForState() {
+  const urlForState = () => {
     const query = buildExploreQuery(state)
     return query ? `/explore?${query}` : '/explore'
   }
-
-  function updateUrl(options) {
-    ctx.syncUrl(urlForState(), options)
-  }
-
-  function scheduleSkeleton() {
-    if (hasRendered) return
-    clearTimeout(skeletonTimer)
-    skeletonTimer = window.setTimeout(() => {
-      if (ctx.signal.aborted || hasRendered) return
-      setChildren(resultsRegion, skeletonCards({ count: 6, list: effectiveView() === 'list' }))
-    }, 160)
-  }
+  const updateUrl = (options) => ctx.syncUrl(urlForState(), options)
 
   function updateDistrictVisibility() {
     districtFilter.hidden = !(state.category === 'all' || state.category === 'food')
@@ -177,8 +121,7 @@ export function render(container, ctx) {
 
   function syncDistrictChips() {
     for (const chip of districtChipRow.querySelectorAll('[data-district]')) {
-      const value = chip.dataset.district
-      const active = value === state.district
+      const active = chip.dataset.district === state.district
       chip.classList.toggle('is-active', active)
       chip.setAttribute('aria-pressed', String(active))
     }
@@ -186,29 +129,23 @@ export function render(container, ctx) {
 
   function renderDistrictChips() {
     if (!meta) return
-    const chips = [
-      h('button', {
-        class: 'chip chip--filter',
-        type: 'button',
-        'aria-pressed': String(state.district === ''),
-        dataset: { district: '' },
-        onclick: () => chooseDistrict(''),
-      }, '全部区域'),
-      ...(meta.districts ?? []).map((district) => h('button', {
-        class: 'chip chip--filter',
-        type: 'button',
-        'aria-pressed': String(state.district === district.name),
-        dataset: { district: district.name },
-        onclick: () => chooseDistrict(district.name),
-      }, district.name, h('span', { class: 'chip-count' }, formatNumber(district.count)))),
-    ]
-    setChildren(districtChipRow, ...chips)
+    const makeChip = (value, ...children) => h('button', {
+      class: 'chip chip--filter',
+      type: 'button',
+      'aria-pressed': String(state.district === value),
+      dataset: { district: value },
+      onclick: () => chooseDistrict(value),
+    }, ...children)
+    setChildren(districtChipRow,
+      makeChip('', '全部区域'),
+      ...(meta.districts ?? []).map((d) => makeChip(d.name, d.name, h('span', { class: 'chip-count' }, formatNumber(d.count)))),
+    )
     syncDistrictChips()
   }
 
   function chooseDistrict(name) {
     if (state.district === name) {
-      if (name === '') return
+      if (!name) return
       state.district = ''
     } else {
       state.district = name
@@ -219,22 +156,8 @@ export function render(container, ctx) {
     fetchItems()
   }
 
-  function buildEmptyDescription() {
-    const pieces = []
-    if (state.q) pieces.push(`搜索「${state.q}」`)
-    if (state.category !== 'all') pieces.push(CATEGORY_META[state.category]?.label ?? state.category)
-    if (state.district) pieces.push(state.district)
-    return pieces.length
-      ? `当前条件：${pieces.join(' · ')}。没有匹配到记录，换个关键词或放宽筛选试试。`
-      : '这个条件下暂时没有记录。'
-  }
-
   function resetFilters() {
-    state.q = ''
-    state.category = 'all'
-    state.district = ''
-    state.sort = 'default'
-    state.page = 1
+    Object.assign(state, { q: '', category: 'all', district: '', sort: 'default', page: 1 })
     input.value = ''
     sortSelect.value = 'default'
     segmented.setValue('all', { silent: true })
@@ -247,33 +170,34 @@ export function render(container, ctx) {
 
   function renderResults(result) {
     if (result.total === 0) {
+      const pieces = [
+        state.q && `搜索「${state.q}」`,
+        state.category !== 'all' && (CATEGORY_META[state.category]?.label ?? state.category),
+        state.district,
+      ].filter(Boolean)
       setChildren(resultsRegion, emptyState({
         iconName: 'search',
         title: '没找到匹配的店',
-        description: buildEmptyDescription(),
+        description: pieces.length ? `当前条件：${pieces.join(' · ')}。没有匹配到记录，换个关键词或放宽筛选试试。` : '这个条件下暂时没有记录。',
         actionLabel: '清空条件',
         onAction: resetFilters,
       }))
       return
     }
-
-    const summary = h('div', { class: 'results-summary', role: 'status', 'aria-live': 'polite' },
-      h('span', {}, h('strong', {}, formatNumber(result.total)), ' 家店铺'),
-      h('span', { class: 'results-page-indicator' }, `第 ${result.page} / ${result.totalPages} 页`),
+    setChildren(resultsRegion,
+      h('div', { class: 'results-summary', role: 'status', 'aria-live': 'polite' },
+        h('span', {}, h('strong', {}, formatNumber(result.total)), ' 家店铺'),
+        h('span', { class: 'results-page-indicator' }, `第 ${result.page} / ${result.totalPages} 页`),
+      ),
+      h('div', { class: `place-grid${effectiveView() === 'list' ? ' is-list' : ''}` },
+        ...result.items.map((item) => placeCard(item, { query: state.q })),
+      ),
+      createPager({
+        page: result.page,
+        totalPages: result.totalPages,
+        onChange: (nextPage) => { state.page = nextPage; updateUrl(); fetchItems({ scroll: true }) },
+      }),
     )
-    const grid = h('div', { class: `place-grid${effectiveView() === 'list' ? ' is-list' : ''}` },
-      ...result.items.map((item) => placeCard(item, { query: state.q })),
-    )
-    const pager = createPager({
-      page: result.page,
-      totalPages: result.totalPages,
-      onChange: (nextPage) => {
-        state.page = nextPage
-        updateUrl()
-        fetchItems({ scroll: true })
-      },
-    })
-    setChildren(resultsRegion, summary, grid, pager)
   }
 
   function applyView() {
@@ -281,55 +205,24 @@ export function render(container, ctx) {
     if (!grid) return
     grid.classList.toggle('is-list', effectiveView() === 'list')
     if (!prefersReducedMotion() && typeof grid.animate === 'function') {
-      grid.animate([
-        { opacity: 0.35, transform: 'scale(.985)' },
-        { opacity: 1, transform: 'scale(1)' },
-      ], { duration: 200, easing: 'cubic-bezier(.2,.8,.25,1)' })
-    }
-  }
-
-  function nextListController() {
-    cleanupListAbort?.()
-    cleanupListAbort = null
-    listController?.abort()
-    const controller = new AbortController()
-    listController = controller
-    const onParentAbort = () => controller.abort()
-    if (ctx.signal.aborted) {
-      controller.abort()
-    } else {
-      ctx.signal.addEventListener('abort', onParentAbort, { once: true })
-      cleanupListAbort = () => ctx.signal.removeEventListener('abort', onParentAbort)
-    }
-    return {
-      controller,
-      cleanup: () => {
-        ctx.signal.removeEventListener('abort', onParentAbort)
-        if (listController === controller) {
-          listController = null
-          cleanupListAbort = null
-        }
-      },
+      grid.animate([{ opacity: 0.35, transform: 'scale(.985)' }, { opacity: 1, transform: 'scale(1)' }], {
+        duration: 200,
+        easing: 'cubic-bezier(.2,.8,.25,1)',
+      })
     }
   }
 
   async function fetchItems({ initial = false, scroll = false } = {}) {
-    const { controller, cleanup } = nextListController()
-    const seq = ++requestSeq
+    const req = requests.next()
     if (!initial && hasRendered) {
       resultsRegion.classList.add('is-loading')
       resultsRegion.setAttribute('aria-busy', 'true')
     }
     try {
       const result = await api.items({
-        q: state.q,
-        category: state.category,
-        district: state.district,
-        sort: state.sort,
-        page: state.page,
-        pageSize: PAGE_SIZE,
-      }, { signal: controller.signal })
-      if (controller.signal.aborted || seq !== requestSeq) return
+        q: state.q, category: state.category, district: state.district, sort: state.sort, page: state.page, pageSize: PAGE_SIZE,
+      }, { signal: req.signal })
+      if (!req.isCurrent()) return
       clearTimeout(skeletonTimer)
       resultsRegion.classList.remove('is-loading')
       resultsRegion.removeAttribute('aria-busy')
@@ -340,32 +233,21 @@ export function render(container, ctx) {
       hasRendered = true
       renderResults(result)
       ctx.markReady?.()
-      if (scroll) scrollToResults()
+      if (scroll) scrollIntoViewSmooth(resultsRegion)
     } catch (error) {
-      if (isAbortError(error) || controller.signal.aborted || seq !== requestSeq) return
+      if (isAbortError(error) || !req.isCurrent()) return
       clearTimeout(skeletonTimer)
       resultsRegion.classList.remove('is-loading')
       resultsRegion.removeAttribute('aria-busy')
       setChildren(resultsRegion, errorState({
         title: '检索结果加载失败',
         description: error?.message || '请稍后再试。',
-        onRetry: () => {
-          if (!meta) loadMeta()
-          fetchItems({ initial: !hasRendered })
-        },
+        onRetry: () => { if (!meta) loadMeta(); fetchItems({ initial: !hasRendered }) },
       }))
       ctx.markReady?.()
     } finally {
-      cleanup()
+      req.done()
     }
-  }
-
-  function scrollToResults() {
-    if (prefersReducedMotion()) {
-      resultsRegion.scrollIntoView({ block: 'start' })
-      return
-    }
-    resultsRegion.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }
 
   async function loadMeta() {
@@ -374,12 +256,8 @@ export function render(container, ctx) {
       if (ctx.signal.aborted) return
       meta = nextMeta
       const validDistricts = new Set((meta.districts ?? []).map((entry) => entry.name))
-      let districtDropped = false
-      if (state.district && validDistricts.size > 0 && !validDistricts.has(state.district)) {
-        state.district = ''
-        state.page = 1
-        districtDropped = true
-      }
+      const districtDropped = Boolean(state.district && validDistricts.size > 0 && !validDistricts.has(state.district))
+      if (districtDropped) { state.district = ''; state.page = 1 }
       renderDistrictChips()
       updateDistrictVisibility()
       if (districtDropped) {
@@ -388,20 +266,16 @@ export function render(container, ctx) {
       }
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
-      // Keep items interactive even if district metadata transiently fails.
     }
   }
 
-  function init() {
-    loadMeta()
-    fetchItems({ initial: !hasRendered })
-  }
-
   media.addEventListener('change', applyView, { signal: ctx.signal })
-
-  // Normalize unknown/invalid URL values once, without adding a history entry.
   if (urlForState() !== `${ctx.pathname}${ctx.search}`) updateUrl({ replace: true })
-
-  scheduleSkeleton()
-  init()
+  skeletonTimer = window.setTimeout(() => {
+    if (!ctx.signal.aborted && !hasRendered) {
+      setChildren(resultsRegion, skeletonCards({ count: 6, list: effectiveView() === 'list' }))
+    }
+  }, 160)
+  loadMeta()
+  fetchItems({ initial: true })
 }

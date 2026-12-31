@@ -2,63 +2,45 @@ import { api } from '../api.js'
 import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { CATEGORY_META, formatNumber, truncate } from '../lib/format.js'
+import { coveredUrbanDistrictCount, createPickerLauncher, sectionHead } from '../lib/page.js'
 import { placeCard } from '../components/placeCard.js'
 import { countRoll } from '../components/countRoll.js'
 import { createAutocomplete } from '../components/autocomplete.js'
+import { createSearchBox } from '../components/searchBox.js'
 import { skeletonCards, errorState } from '../components/states.js'
 
-function statPlaceholder(label) {
-  return h('div', { class: 'hero-stat' },
-    h('span', { class: 'hero-stat-label' }, label),
-    h('span', { class: 'hero-stat-value' }, '—'),
-  )
-}
+const STAT_LABELS = ['收录店铺', '覆盖区域', '群友贡献人', '避雷提醒']
+const QUICK_TERMS = ['潮汕', '自助', '烧烤', '麻辣烫', '火锅']
 
 function heroSection(ctx, { onPick } = {}) {
   const stats = h('div', { class: 'hero-stats' },
-    statPlaceholder('收录店铺'),
-    statPlaceholder('覆盖区域'),
-    statPlaceholder('群友贡献人'),
-    statPlaceholder('避雷提醒'),
+    ...STAT_LABELS.map((label) => h('div', { class: 'hero-stat' },
+      h('span', { class: 'hero-stat-label' }, label),
+      h('span', { class: 'hero-stat-value' }, '—'),
+    )),
   )
 
-  const input = h('input', {
-    type: 'search',
-    name: 'q',
-    placeholder: '搜店名、菜名、地址，比如「潮汕牛肉」',
-    'aria-label': '搜索深圳美食',
-    enterkeyhint: 'search',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  })
-
-  function submitSearch(raw) {
+  const submitSearch = (raw) => {
     const q = String(raw ?? '').trim()
     ctx.navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
   }
-
-  const form = h('form', { class: 'search-box search-box--hero', role: 'search', onsubmit: (event) => {
-    event.preventDefault()
-    submitSearch(input.value)
-  } },
-  h('div', { class: 'search-field' },
-    icon('search', 20, 'search-leading'),
-    input,
-    h('button', { class: 'search-submit', type: 'submit' }, icon('search', 17), h('span', {}, '搜一下')),
-  ))
+  const { form, input } = createSearchBox({
+    variant: 'hero',
+    buttonText: '搜一下',
+    leadingSize: 20,
+    submitSize: 17,
+    onSubmit: submitSearch,
+  })
   createAutocomplete({
     input,
     host: form,
     signal: ctx.signal,
     ariaLabel: '搜索深圳美食',
-    onSelect: (suggestion) => {
-      submitSearch(suggestion.value ?? suggestion.label ?? suggestion.name ?? input.value)
-    },
+    onSelect: (s) => submitSearch(s.value ?? s.label ?? s.name ?? input.value),
   })
 
-  const quickTerms = ['潮汕', '自助', '烧烤', '麻辣烫', '火锅']
   const quickChips = h('div', { class: 'hero-chips' },
-    ...quickTerms.map((term) => h('button', {
+    ...QUICK_TERMS.map((term) => h('button', {
       class: 'chip chip--ghost',
       type: 'button',
       onclick: () => ctx.navigate(`/explore?q=${encodeURIComponent(term)}`),
@@ -100,49 +82,30 @@ function heroSection(ctx, { onPick } = {}) {
           h('span', { class: 'hero-disc-label' }, '群友共创'),
           h('span', { class: 'hero-disc-action' }, icon('sparkle', 14), '今天吃什么'),
         ),
-        h('span', { class: 'hero-tag hero-tag--a', 'aria-hidden': 'true' }, '潮汕牛肉'),
-        h('span', { class: 'hero-tag hero-tag--b', 'aria-hidden': 'true' }, '自助放题'),
-        h('span', { class: 'hero-tag hero-tag--c', 'aria-hidden': 'true' }, '干饭省钱'),
-        h('span', { class: 'hero-tag hero-tag--d', 'aria-hidden': 'true' }, '黑榜避雷'),
+        ...[['a', '潮汕牛肉'], ['b', '自助放题'], ['c', '干饭省钱'], ['d', '黑榜避雷']]
+          .map(([k, text]) => h('span', { class: `hero-tag hero-tag--${k}`, 'aria-hidden': 'true' }, text)),
       ),
     ),
   )
-
   return { hero, stats }
 }
 
-function sectionHead({ id, title, description, action }) {
-  return h('div', { class: 'section-head' },
-    h('div', {},
-      h('h2', { class: 'section-title', id }, title),
-      description ? h('p', { class: 'section-description' }, description) : null,
-    ),
-    action ?? null,
-  )
-}
-
 function districtSection(meta) {
-  const districts = meta.districts ?? []
   const actions = h('div', { class: 'district-board-actions' },
     h('a', { class: 'text-link', href: '/districts' }, '进入区域分布', icon('arrowRight', 14)),
     h('a', { class: 'text-link text-link--muted', href: '/explore' }, '浏览全部', icon('arrowRight', 14)),
   )
   return h('section', { class: 'home-section', 'aria-labelledby': 'districts-title' },
-    sectionHead({
-      id: 'districts-title',
-      title: '按区域逛',
-      description: '从福田到深汕，每个区收录了多少家好店，一眼看清。',
-      action: actions,
-    }),
+    sectionHead({ id: 'districts-title', title: '按区域逛', description: '从福田到深汕，每个区收录了多少家好店，一眼看清。', action: actions }),
     h('div', { class: 'district-grid' },
-      ...districts.map((district, index) => h('a', {
+      ...(meta.districts ?? []).map((d, i) => h('a', {
         class: 'district-card',
-        href: `/explore?district=${encodeURIComponent(district.name)}`,
-        dataset: { empty: district.count === 0 ? 'true' : 'false' },
+        href: `/explore?district=${encodeURIComponent(d.name)}`,
+        dataset: { empty: d.count === 0 ? 'true' : 'false' },
       },
-      h('span', { class: 'district-index' }, String(index + 1).padStart(2, '0')),
-      h('span', { class: 'district-name' }, district.name),
-      h('span', { class: 'district-count' }, district.count === 0 ? '暂无收录' : `${formatNumber(district.count)} 家`),
+      h('span', { class: 'district-index' }, String(i + 1).padStart(2, '0')),
+      h('span', { class: 'district-name' }, d.name),
+      h('span', { class: 'district-count' }, d.count === 0 ? '暂无收录' : `${formatNumber(d.count)} 家`),
       )),
     ),
   )
@@ -150,23 +113,19 @@ function districtSection(meta) {
 
 function categorySection(meta) {
   return h('section', { class: 'home-section', 'aria-labelledby': 'categories-title' },
-    sectionHead({
-      id: 'categories-title',
-      title: '想吃什么',
-      description: '不只有正餐：饮品甜品、零食饮料、休闲娱乐也都在这份快照里。',
-    }),
+    sectionHead({ id: 'categories-title', title: '想吃什么', description: '不只有正餐：饮品甜品、零食饮料、休闲娱乐也都在这份快照里。' }),
     h('div', { class: 'category-grid' },
       ...(meta.categories ?? []).map((category) => {
-        const metaInfo = CATEGORY_META[category.key] ?? CATEGORY_META.food
+        const info = CATEGORY_META[category.key] ?? CATEGORY_META.food
         return h('a', {
           class: 'category-card',
           href: `/explore?category=${encodeURIComponent(category.key)}`,
           dataset: { category: category.key },
         },
-        h('span', { class: 'category-icon' }, icon(metaInfo.icon, 30)),
-        h('span', { class: 'category-name' }, metaInfo.label),
+        h('span', { class: 'category-icon' }, icon(info.icon, 30)),
+        h('span', { class: 'category-name' }, info.label),
         h('span', { class: 'category-count' }, `${formatNumber(category.count)} 家店`),
-        h('span', { class: 'category-desc' }, category.description || metaInfo.description),
+        h('span', { class: 'category-desc' }, category.description || info.description),
         h('span', { class: 'category-arrow' }, icon('arrowRight', 16)),
         )
       }),
@@ -176,7 +135,7 @@ function categorySection(meta) {
 
 function popularSection(stats) {
   const items = (stats.topLiked ?? []).slice(0, 6)
-  if (items.length === 0) return null
+  if (!items.length) return null
   return h('section', { class: 'home-section', 'aria-labelledby': 'popular-title' },
     sectionHead({
       id: 'popular-title',
@@ -188,26 +147,6 @@ function popularSection(stats) {
   )
 }
 
-function tipMini(tip) {
-  return h('a', { class: 'mini-card mini-tip', href: '/tips' },
-    h('span', { class: 'mini-kicker' }, tip.method || '省钱'),
-    h('strong', { class: 'mini-title' }, tip.name),
-    h('span', { class: 'mini-text' }, truncate(tip.description, 74)),
-    h('span', { class: 'mini-icon' }, icon('wallet', 18)),
-  )
-}
-
-function warningMini(group) {
-  const reports = group.reports ?? []
-  const latest = reports.find((report) => report.feedback) ?? reports[0]
-  return h('a', { class: 'mini-card mini-warning', href: '/warnings' },
-    h('span', { class: 'mini-kicker' }, `避雷 · ${group.reportCount} 条记录`),
-    h('strong', { class: 'mini-title' }, group.name),
-    h('span', { class: 'mini-text' }, truncate(latest?.feedback || latest?.extra || latest?.avoidDishes || '群友提醒：这家不建议盲冲', 78)),
-    h('span', { class: 'mini-icon' }, icon('alert', 18)),
-  )
-}
-
 function splitSection({ tips, warnings }) {
   return h('section', { class: 'home-section split-section' },
     h('div', { class: 'split-column' },
@@ -216,7 +155,12 @@ function splitSection({ tips, warnings }) {
         description: '吃饭前先搜一圈，能省一点是一点。',
         action: h('a', { class: 'text-link', href: '/tips' }, '全部攻略', icon('arrowRight', 14)),
       }),
-      h('div', { class: 'mini-list' }, ...tips.map((tip) => tipMini(tip))),
+      h('div', { class: 'mini-list' }, ...tips.map((tip) => h('a', { class: 'mini-card mini-tip', href: '/tips' },
+        h('span', { class: 'mini-kicker' }, tip.method || '省钱'),
+        h('strong', { class: 'mini-title' }, tip.name),
+        h('span', { class: 'mini-text' }, truncate(tip.description, 74)),
+        h('span', { class: 'mini-icon' }, icon('wallet', 18)),
+      ))),
     ),
     h('div', { class: 'split-column split-column--warn' },
       sectionHead({
@@ -224,65 +168,47 @@ function splitSection({ tips, warnings }) {
         description: '不吹不黑，这些是群友踩过的坑。',
         action: h('a', { class: 'text-link', href: '/warnings' }, '完整避雷榜', icon('arrowRight', 14)),
       }),
-      h('div', { class: 'mini-list' }, ...warnings.map((group) => warningMini(group))),
+      h('div', { class: 'mini-list' }, ...warnings.map((group) => {
+        const reports = group.reports ?? []
+        const latest = reports.find((r) => r.feedback) ?? reports[0]
+        return h('a', { class: 'mini-card mini-warning', href: '/warnings' },
+          h('span', { class: 'mini-kicker' }, `避雷 · ${group.reportCount} 条记录`),
+          h('strong', { class: 'mini-title' }, group.name),
+          h('span', { class: 'mini-text' }, truncate(latest?.feedback || latest?.extra || latest?.avoidDishes || '群友提醒：这家不建议盲冲', 78)),
+          h('span', { class: 'mini-icon' }, icon('alert', 18)),
+        )
+      })),
     ),
   )
 }
 
 function renderHomeContent({ meta, stats, tips, warnings }) {
-  const warningGroups = (warnings.groups ?? []).slice()
-  warningGroups.sort((a, b) => b.reportCount - a.reportCount)
-  const interestingWarnings = warningGroups
-    .filter((group) => (group.reports ?? []).some((report) => report.feedback))
-    .slice(0, 3)
-  const fallbackWarnings = warningGroups.slice(0, 3)
-  const tipTeasers = (tips.tips ?? []).slice(0, 3)
-
+  const groups = (warnings.groups ?? []).slice().sort((a, b) => b.reportCount - a.reportCount)
+  const interesting = groups.filter((g) => (g.reports ?? []).some((r) => r.feedback)).slice(0, 3)
   return [
     districtSection(meta),
     categorySection(meta),
     popularSection(stats),
-    splitSection({
-      tips: tipTeasers,
-      warnings: interestingWarnings.length ? interestingWarnings : fallbackWarnings,
-    }),
+    splitSection({ tips: (tips.tips ?? []).slice(0, 3), warnings: interesting.length ? interesting : groups.slice(0, 3) }),
   ].filter(Boolean)
 }
 
 function fillHeroStats(statsEl, stats, meta) {
-  const coveredDistricts = (meta.districts ?? []).filter((district) => {
-    const isUrban = typeof district.kind === 'string' && district.kind
-      ? district.kind === 'district'
-      : district.name !== '深圳市外' && district.name !== '深汕合作区'
-    return isUrban && Number(district.count) > 0
-  }).length
   const values = [
-    { label: '收录店铺', value: stats.totals.places, unit: '家' },
-    { label: '覆盖区域', value: coveredDistricts, unit: '区' },
-    { label: '群友贡献人', value: stats.totals.contributors, unit: '位' },
-    { label: '避雷提醒', value: stats.totals.warnings, unit: '条' },
+    [STAT_LABELS[0], stats.totals.places, '家'],
+    [STAT_LABELS[1], coveredUrbanDistrictCount(meta.districts), '区'],
+    [STAT_LABELS[2], stats.totals.contributors, '位'],
+    [STAT_LABELS[3], stats.totals.warnings, '条'],
   ]
-  setChildren(statsEl, ...values.map((item) => h('div', { class: 'hero-stat' },
-    h('span', { class: 'hero-stat-label' }, item.label),
-    h('span', { class: 'hero-stat-value' },
-      countRoll(item.value),
-      h('small', {}, item.unit),
-    ),
+  setChildren(statsEl, ...values.map(([label, value, unit]) => h('div', { class: 'hero-stat' },
+    h('span', { class: 'hero-stat-label' }, label),
+    h('span', { class: 'hero-stat-value' }, countRoll(value), h('small', {}, unit)),
   )))
 }
 
 export function render(container, ctx) {
   let pickerMeta = null
-  let pickerModulePromise = null
-  const openPicker = async (trigger) => {
-    try {
-      pickerModulePromise ??= import('../components/randomPicker.js')
-      const module = await pickerModulePromise
-      module.openRandomPicker({ trigger, meta: pickerMeta, signal: ctx.signal })
-    } catch (error) {
-      console.error('[szms] random picker failed:', error)
-    }
-  }
+  const openPicker = createPickerLauncher(() => pickerMeta, ctx.signal)
   const { hero, stats: heroStats } = heroSection(ctx, { onPick: openPicker })
   const content = h('div', { class: 'home-content container' },
     h('div', { class: 'home-loading' }, skeletonCards({ count: 6 })),
@@ -292,13 +218,22 @@ export function render(container, ctx) {
   const load = async () => {
     setChildren(content, h('div', { class: 'home-loading' }, skeletonCards({ count: 6 })))
     try {
-      const [meta, stats, tips, warnings] = await Promise.all([
-        api.meta({ signal: ctx.signal }),
-        api.stats({ signal: ctx.signal }),
-        api.tips({ signal: ctx.signal }),
-        api.warnings('', { signal: ctx.signal }),
-      ])
+      let bundle
+      try {
+        bundle = await api.bootstrap({ signal: ctx.signal })
+      } catch (error) {
+        if (isAbortError(error) || ctx.signal.aborted) return
+        if (error?.status !== 404) throw error
+        const [meta, stats, tips, warnings] = await Promise.all([
+          api.meta({ signal: ctx.signal }),
+          api.stats({ signal: ctx.signal }),
+          api.tips({ signal: ctx.signal }),
+          api.warnings('', { signal: ctx.signal }),
+        ])
+        bundle = { meta, stats, tips, warnings }
+      }
       if (ctx.signal.aborted) return
+      const { meta, stats, tips, warnings } = bundle
       pickerMeta = meta
       fillHeroStats(heroStats, stats, meta)
       setChildren(content, ...renderHomeContent({ meta, stats, tips, warnings }))

@@ -41,7 +41,7 @@ function snapshotCommunity(dbPath) {
   }
 }
 
-test('fixture: source import preserves community/guest/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, and keeps merged status', () => {
+test('fixture: source import preserves community/guest/auth/review data, hides orphan shops, resurrects reappearing shops, deletes cleared app_meta, bumps catalog_version, and keeps merged status', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-import-source-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const modifiedSource = join(dir, 'sheet-data.json')
@@ -58,35 +58,35 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
     const userShopName = `导入测试用户店${Date.now()}`
     const store = createCommunityStore(dbPath)
     try {
-      const admin = store.createUserWithCode({ displayName: '管理员', role: 'admin' })
-      const member = store.createUserWithCode({ displayName: '特别投稿昵称QQ', role: 'member' })
-      store.loginWithCode(admin.inviteCode)
-      store.loginWithCode(member.inviteCode)
+      const admin = await store.createUserWithCode({ displayName: '管理员', role: 'admin' })
+      const member = await store.createUserWithCode({ displayName: '特别投稿昵称QQ', role: 'member' })
+      await store.loginWithCode(admin.inviteCode)
+      await store.loginWithCode(member.inviteCode)
 
-      const memberRec = store.createSubmission({
+      const memberRec = await store.createSubmission({
         submitterUserId: member.user.id,
         kind: 'recommendation',
         payload: { shopId: targetShopId, extra: '用户专属推荐ZZ', notes: ['用户推荐备注'] },
       })
-      store.reviewSubmission({
+      await store.reviewSubmission({
         submissionId: memberRec.id,
         reviewerUserId: admin.user.id,
         decision: 'approve',
         note: '导入测试通过',
       })
 
-      const keptRec = store.createSubmission({
+      const keptRec = await store.createSubmission({
         submitterUserId: member.user.id,
         kind: 'recommendation',
         payload: { shopId: userKeptShopId, extra: '保留用户专属菜YY', notes: ['旧源消失后仍可搜'] },
       })
-      store.reviewSubmission({
+      await store.reviewSubmission({
         submissionId: keptRec.id,
         reviewerUserId: admin.user.id,
         decision: 'approve',
       })
 
-      const newShop = store.createSubmission({
+      const newShop = await store.createSubmission({
         submitterUserId: member.user.id,
         kind: 'new_shop',
         payload: {
@@ -94,34 +94,34 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
           recommendation: { extra: '导入测试菜', notes: ['导入测试备注'] },
         },
       })
-      store.reviewSubmission({
+      await store.reviewSubmission({
         submissionId: newShop.id,
         reviewerUserId: admin.user.id,
         decision: 'approve',
       })
 
-      const report = store.createSubmission({
+      const report = await store.createSubmission({
         submitterUserId: member.user.id,
         kind: 'report',
         payload: { targetKind: 'shop', shopId: targetShopId, avoidDishes: '用户避雷菜', feedback: '用户避雷反馈' },
       })
-      store.reviewSubmission({
+      await store.reviewSubmission({
         submissionId: report.id,
         reviewerUserId: admin.user.id,
         decision: 'approve',
       })
 
-      store.toggleRecommendationVote({ userId: member.user.id, recommendationId: 'tFutian-2', value: 1 })
-      store.toggleRecommendationVote({ userId: admin.user.id, recommendationId: 'tFutian-2', value: -1 })
-      store.saveShopReview({ userId: member.user.id, shopId: targetShopId, content: '导入保留测试评价' })
-      store.loginWithWechat({
+      await store.toggleRecommendationVote({ userId: member.user.id, recommendationId: 'tFutian-2', value: 1 })
+      await store.toggleRecommendationVote({ userId: admin.user.id, recommendationId: 'tFutian-2', value: -1 })
+      await store.saveShopReview({ userId: member.user.id, shopId: targetShopId, content: '导入保留测试评价' })
+      await store.loginWithWechat({
         channel: 'service_account',
         appId: 'wx-import-test',
         openid: 'import-openid',
         unionid: 'import-unionid',
         nickname: '微信导入测试',
       })
-      store.createOAuthState({ channel: 'service_account', mode: 'login' })
+      await store.createOAuthState({ channel: 'service_account', mode: 'login' })
     } finally {
       store.close()
     }
@@ -130,6 +130,7 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
     const direct = new DatabaseSync(dbPath)
     direct.exec('PRAGMA foreign_keys = ON')
     direct.prepare("INSERT INTO app_meta(key, value) VALUES ('last_sync_at', '2026-12-30T00:00:00.000Z')").run()
+    const catVerBefore = Number(direct.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value ?? 0)
     direct.prepare("INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value) VALUES ('guest_hash_1', 'tFutian-2', 1)").run()
     direct.prepare("INSERT INTO shop_checkins(actor_key, shop_id, user_id) VALUES ('guest:guest_hash_1', ?, NULL)").run(targetShopId)
     direct.prepare("UPDATE shops SET status = 'merged', merged_into = ? WHERE id = ?").run(targetShopId, mergedSourceShopId)
@@ -137,12 +138,6 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
 
     const beforeCommunity = snapshotCommunity(dbPath)
 
-    // Mutate snapshot:
-    // 1. Update recommender of tFutian-2;
-    // 2. Remove tFutian-3 (orphan shop -> hidden);
-    // 3. Remove tNanshan-2 (shop has user rec -> stays active & clears stale source term);
-    // 4. Clear summary_note in 数据总结 (must be deleted from app_meta while keeping last_sync_at);
-    // 5. Rename 宝安区 sheet.id (`tBaoan` -> `tBaoanV2`).
     const source = JSON.parse(readFileSync(fixturePath, 'utf8'))
     const futian = source.sheets.find((sheet) => sheet.name === '福田区')
     futian.rows[1][4] = { v: '推荐人甲V2' }
@@ -166,6 +161,8 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
       assert.equal(check.prepare('SELECT status FROM shops WHERE id = ?').get(userKeptShopId).status, 'active')
       assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'summary_note'").get(), undefined, 'cleared summary_note must be deleted')
       assert.equal(check.prepare("SELECT value FROM app_meta WHERE key = 'last_sync_at'").get().value, '2026-12-30T00:00:00.000Z')
+      const catVerAfter = Number(check.prepare("SELECT value FROM app_meta WHERE key = 'catalog_version'").get()?.value ?? 0)
+      assert.equal(catVerAfter, catVerBefore + 1, 'import-source must atomically bump catalog_version')
 
       const keptSearch = check.prepare('SELECT search_text FROM shops WHERE id = ?').get(userKeptShopId).search_text
       assert.ok(keptSearch.includes('保留用户专属菜yy'))
@@ -182,7 +179,6 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
       check.close()
     }
 
-    // P1-2 verification: when removed row tFutian-3 REAPPEARS in source, its hidden shop MUST resurrect to 'active'!
     const resurrectedStats = importSourceDatabase({ sourcePath: fixturePath, dbPath, backup: false })
     assert.ok(resurrectedStats.shops.resurrected >= 1, 'reappearing hidden source shop must resurrect to active')
     const checkRevived = new DatabaseSync(dbPath, { readOnly: true })
@@ -197,13 +193,13 @@ test('fixture: source import preserves community/guest/auth/review data, hides o
 
     const repo = createRepository(dbPath)
     try {
-      const userRecSearch = repo.listItems({ q: '用户专属推荐ZZ' })
+      const userRecSearch = await repo.listItems({ q: '用户专属推荐ZZ' })
       assert.ok(userRecSearch.items.some((item) => item.id === targetShopId))
-      const userRecommenderSearch = repo.listItems({ q: '特别投稿昵称QQ' })
+      const userRecommenderSearch = await repo.listItems({ q: '特别投稿昵称QQ' })
       assert.ok(userRecommenderSearch.items.some((item) => item.id === targetShopId))
-      const userShopSearch = repo.listItems({ q: userShopName })
+      const userShopSearch = await repo.listItems({ q: userShopName })
       assert.ok(userShopSearch.items.some((item) => item.name === userShopName))
-      assert.ok(repo.listWarnings('用户避雷反馈').groups.length > 0)
+      assert.ok((await repo.listWarnings('用户避雷反馈')).groups.length > 0)
     } finally {
       repo.close()
     }
@@ -227,7 +223,6 @@ test('fixture: importSourceDatabase enforces mass-hide guard (aborts without bac
     )
     assert.equal(existsSync(backupDir) ? readdirSync(backupDir).length : 0, 0)
 
-    // Remove > 50% of source recommendations (with custom small minHideThreshold=2 to test guard).
     const emptied = JSON.parse(readFileSync(fixturePath, 'utf8'))
     emptied.sheets.find((s) => s.name === '福田区').rows = [emptied.sheets.find((s) => s.name === '福田区').rows[0]]
     emptied.sheets.find((s) => s.name === '宝安区').rows = [emptied.sheets.find((s) => s.name === '宝安区').rows[0]]
@@ -248,7 +243,7 @@ test('fixture: importSourceDatabase enforces mass-hide guard (aborts without bac
 
 test('live snapshot: source import preserves community/review/auth data and hides removed source row', {
   skip: !hasLiveSnapshot && '缺少本地 database/source/sheet-data.json（见 pnpm fetch:sheet）',
-}, () => {
+}, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'szms-import-live-'))
   const dbPath = join(dir, 'runtime.sqlite')
   const modifiedSource = join(dir, 'sheet-data.json')
@@ -260,9 +255,9 @@ test('live snapshot: source import preserves community/review/auth data and hide
 
     const store = createCommunityStore(dbPath)
     try {
-      const admin = store.createUserWithCode({ displayName: '管理员', role: 'admin' })
-      store.toggleRecommendationVote({ userId: admin.user.id, recommendationId: 'xucXdV-2', value: 1 })
-      store.saveShopReview({ userId: admin.user.id, shopId: targetShopId, content: '实测保留评价' })
+      const admin = await store.createUserWithCode({ displayName: '管理员', role: 'admin' })
+      await store.toggleRecommendationVote({ userId: admin.user.id, recommendationId: 'xucXdV-2', value: 1 })
+      await store.saveShopReview({ userId: admin.user.id, shopId: targetShopId, content: '实测保留评价' })
     } finally {
       store.close()
     }

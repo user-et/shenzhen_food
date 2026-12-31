@@ -36,6 +36,7 @@ import {
   formatUserRecommendationSearchText,
   normalizeSheetToV2,
 } from '../../database/lib/sheet-normalize.mjs'
+import { chunkArray as chunk } from './repository-sql.mjs'
 
 export const SNAPSHOT_PREFIX = 'snapshots/'
 export const LATEST_META_KEY = 'snapshots/latest-meta.json'
@@ -73,14 +74,6 @@ function zeroSummary() {
     referenceTablesUpdated: 0,
     statementCount: 0,
   }
-}
-
-function chunk(items, size) {
-  const out = []
-  for (let i = 0; i < items.length; i += size) {
-    out.push(items.slice(i, i + size))
-  }
-  return out
 }
 
 function sameVal(a, b) {
@@ -508,22 +501,16 @@ export async function syncSheetToDatabase(adapter, {
     }
 
     // Validate no sheet ID collides with a community-origin row.
-    for (const shop of normalized.shops) {
-      const prev = existingShops.get(shop.id)
-      if (prev && prev.origin !== 'sheet') {
-        throw syncError(409, 'id_conflict', `源店铺 id 与社区店铺冲突：${shop.id}`)
-      }
-    }
-    for (const rec of normalized.recommendations) {
-      const prev = existingRecs.get(rec.id)
-      if (prev && prev.origin !== 'sheet') {
-        throw syncError(409, 'id_conflict', `源推荐 id 与社区推荐冲突：${rec.id}`)
-      }
-    }
-    for (const rep of normalized.reports) {
-      const prev = existingReports.get(rep.id)
-      if (prev && prev.origin !== 'sheet') {
-        throw syncError(409, 'id_conflict', `源避雷 id 与社区避雷冲突：${rep.id}`)
+    for (const [rows, existingMap, label] of [
+      [normalized.shops, existingShops, '源店铺'],
+      [normalized.recommendations, existingRecs, '源推荐'],
+      [normalized.reports, existingReports, '源避雷'],
+    ]) {
+      for (const item of rows) {
+        const prev = existingMap.get(item.id)
+        if (prev && prev.origin !== 'sheet') {
+          throw syncError(409, 'id_conflict', `${label} id 与社区记录冲突：${item.id}`)
+        }
       }
     }
 
@@ -682,49 +669,17 @@ export async function syncSheetToDatabase(adapter, {
     }
 
     // 5. Diff all 7 reference tables (0 SQL emitted for unchanged tables).
+    const keyedRefSpecs = [
+      ['categories', 'key', ['key', 'label', 'description', 'sort_order'], normalized.categories, categoriesBatch.results],
+      ['districts', 'name', ['name', 'sort_order', 'kind'], normalized.districts, districtsBatch.results],
+      ['source_tabs', 'id', ['id', 'name', 'kind', 'cells', 'rows'], normalized.sourceTabs, sourceTabsBatch.results],
+      ['tips', 'id', ['id', 'source_row', 'method', 'name', 'icon', 'example', 'description', 'raw'], normalized.tips, tipsBatch.results],
+      ['actions', 'id', ['id', 'store', 'action', 'district', 'source_row', 'matched_place_id', 'raw'], normalized.actions, actionsBatch.results],
+      ['likes_entries', 'id', ['id', 'name', 'normalized_name', 'district', 'likes', 'source_row'], normalized.likesEntries, likesBatch.results],
+    ]
     const refDiffs = [
-      diffKeyedReferenceTable({
-        table: 'categories',
-        pk: 'key',
-        columns: ['key', 'label', 'description', 'sort_order'],
-        incoming: normalized.categories,
-        existingRows: categoriesBatch.results,
-      }),
-      diffKeyedReferenceTable({
-        table: 'districts',
-        pk: 'name',
-        columns: ['name', 'sort_order', 'kind'],
-        incoming: normalized.districts,
-        existingRows: districtsBatch.results,
-      }),
-      diffKeyedReferenceTable({
-        table: 'source_tabs',
-        pk: 'id',
-        columns: ['id', 'name', 'kind', 'cells', 'rows'],
-        incoming: normalized.sourceTabs,
-        existingRows: sourceTabsBatch.results,
-      }),
-      diffKeyedReferenceTable({
-        table: 'tips',
-        pk: 'id',
-        columns: ['id', 'source_row', 'method', 'name', 'icon', 'example', 'description', 'raw'],
-        incoming: normalized.tips,
-        existingRows: tipsBatch.results,
-      }),
-      diffKeyedReferenceTable({
-        table: 'actions',
-        pk: 'id',
-        columns: ['id', 'store', 'action', 'district', 'source_row', 'matched_place_id', 'raw'],
-        incoming: normalized.actions,
-        existingRows: actionsBatch.results,
-      }),
-      diffKeyedReferenceTable({
-        table: 'likes_entries',
-        pk: 'id',
-        columns: ['id', 'name', 'normalized_name', 'district', 'likes', 'source_row'],
-        incoming: normalized.likesEntries,
-        existingRows: likesBatch.results,
-      }),
+      ...keyedRefSpecs.map(([table, pk, columns, incoming, existingRows]) =>
+        diffKeyedReferenceTable({ table, pk, columns, incoming, existingRows })),
       diffAboutNotes(normalized.aboutNotes, aboutNotesBatch.results),
     ]
     const refStatements = []
@@ -832,6 +787,8 @@ export async function syncSheetToDatabase(adapter, {
     metaUpdates.set('source_content_hash', contentHash)
     metaUpdates.set('last_sync_at', checkedAt)
     metaUpdates.set('last_sync_status', 'synced')
+    const prevCatalogVersion = Number.parseInt(existingAppMeta.get('catalog_version') ?? '0', 10)
+    metaUpdates.set('catalog_version', String((Number.isFinite(prevCatalogVersion) ? prevCatalogVersion : 0) + 1))
     const projectedStatementCount = writeStatements.length + 1
     summary.statementCount = projectedStatementCount
     metaUpdates.set('last_sync_summary', JSON.stringify(summary))

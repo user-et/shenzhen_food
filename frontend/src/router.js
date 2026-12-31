@@ -259,24 +259,32 @@ export function createRouter({ main, chrome }) {
   function bindLinks() {
     if (clickListenerBound) return
     clickListenerBound = true
-    document.addEventListener('click', (event) => {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-      const target = event.target instanceof Element ? event.target : event.target?.parentElement
-      const anchor = target?.closest?.('a[href]')
-      if (!anchor) return
-      if (anchor.target && anchor.target !== '_self') return
-      if (anchor.hasAttribute('download') || anchor.dataset.native !== undefined) return
+    const prefetched = new Set()
+    const resolveLink = (e) => {
+      const el = e.target instanceof Element ? e.target : e.target?.parentElement
+      const a = el?.closest?.('a[href]')
+      if (!a || (a.target && a.target !== '_self') || a.hasAttribute('download') || a.dataset.native !== undefined) return null
       let url
-      try {
-        url = new URL(anchor.href, window.location.href)
-      } catch {
-        return
-      }
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') return
-      if (url.origin !== window.location.origin) return
-      if (isServerRoute(url.pathname)) return
-      if (url.hash) return
-      event.preventDefault()
+      try { url = new URL(a.href, location.href) } catch { return null }
+      if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin !== location.origin || isServerRoute(url.pathname)) return null
+      return url
+    }
+    const onPrefetch = (e) => {
+      const c = navigator.connection
+      if (c?.saveData || c?.effectiveType?.includes('2g')) return
+      const url = resolveLink(e)
+      const m = url && matchRoute(url.pathname)
+      if (!m || prefetched.has(m.route.name)) return
+      prefetched.add(m.route.name)
+      m.route.load().catch(() => { prefetched.delete(m.route.name) })
+    }
+    document.addEventListener('pointerover', onPrefetch, { passive: true })
+    document.addEventListener('focusin', onPrefetch, { passive: true })
+    document.addEventListener('click', (e) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      const url = resolveLink(e)
+      if (!url || url.hash) return
+      e.preventDefault()
       navigate(`${url.pathname}${url.search}`)
     })
   }

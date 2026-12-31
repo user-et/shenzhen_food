@@ -1,7 +1,7 @@
 # v2 数据模型与迁移方案
 
 > 状态：**阶段 A、B、C 核心已实施；源数据增量同步/WAL/备份已补齐；阶段 D 未开始。**  
-> 配套 schema：[database/schema-v2.sql](../database/schema-v2.sql)。  
+> 配套 schema：[database/d1/0001_init.sql](../database/d1/0001_init.sql)。  
 > 已确认的产品决定：浏览匿名；早期一人一邀请码（可重复登录、可吊销），绑定角色的码可审核；邀请用户和原表贡献者分开看；新店、推荐、避雷先审核；夯/拉评价即时；黑榜店铺只在黑榜可查；黑榜包含品牌/范围级提醒；`reviewer` 和 `admin` 都可以审核自己的投稿；没有地址的饮品/零食推荐按品牌级店铺合并（`shops.scope = 'brand'`）。
 
 ## 1. 为什么不能直接往 `places` 加字段

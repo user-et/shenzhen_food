@@ -3,17 +3,21 @@ import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { CATEGORY_META, formatNumber } from '../lib/format.js'
 import { feedbackTotals } from '../lib/feedback.js'
+import { subpageHead } from '../lib/page.js'
 import { countRoll } from '../components/countRoll.js'
 import { errorState, skeletonBlock } from '../components/states.js'
 
-function kpiCard({ label, value, hint, iconName, tone = '' }) {
-  return h('div', { class: `kpi-card${tone ? ` kpi-card--${tone}` : ''}` },
-    h('span', { class: 'kpi-icon', 'aria-hidden': 'true' }, icon(iconName, 20)),
-    h('span', { class: 'kpi-label' }, label),
-    h('span', { class: 'kpi-value' }, countRoll(value)),
-    hint ? h('span', { class: 'kpi-hint' }, hint) : null,
-  )
-}
+const kpiCard = ({ label, value, hint, iconName, tone = '' }) => h('div', { class: `kpi-card${tone ? ` kpi-card--${tone}` : ''}` },
+  h('span', { class: 'kpi-icon', 'aria-hidden': 'true' }, icon(iconName, 20)),
+  h('span', { class: 'kpi-label' }, label),
+  h('span', { class: 'kpi-value' }, countRoll(value)),
+  hint ? h('span', { class: 'kpi-hint' }, hint) : null,
+)
+
+const dashCard = (title, sub, children, wide = false) => h('section', { class: `dash-card${wide ? ' dash-card--wide' : ''}` },
+  h('div', { class: 'dash-head' }, h('h2', {}, title), typeof sub === 'string' ? h('span', { class: 'dash-sub' }, sub) : sub),
+  ...children,
+)
 
 function barRow({ label, value, max, suffix = '', muted = false }) {
   const width = max > 0 ? Math.max(value > 0 ? 2 : 0, Math.round((value / max) * 100)) : 0
@@ -22,139 +26,92 @@ function barRow({ label, value, max, suffix = '', muted = false }) {
       h('span', { class: 'bar-label' }, label),
       h('span', { class: 'bar-value' }, `${formatNumber(value)}${suffix}`),
     ),
-    h('div', { class: 'bar-track', 'aria-hidden': 'true' },
-      h('div', { class: 'bar-fill', style: { '--bar': `${width}%` } }),
-    ),
+    h('div', { class: 'bar-track', 'aria-hidden': 'true' }, h('div', { class: 'bar-fill', style: { '--bar': `${width}%` } })),
   )
 }
 
-function districtCard(stats) {
+function buildCards(stats) {
   const districts = (stats.districts ?? []).slice().sort((a, b) => b.count - a.count || a.sort_order - b.sort_order)
-  const max = Math.max(...districts.map((district) => district.count), 1)
-  return h('section', { class: 'dash-card dash-card--wide' },
-    h('div', { class: 'dash-head' },
-      h('h2', {}, '区域收录分布'),
-      h('span', { class: 'dash-sub' }, `${districts.filter((district) => district.count > 0).length} 个区域有收录`),
-    ),
-    h('div', { class: 'bar-columns' },
-      ...districts.map((district) => barRow({
-        label: district.name,
-        value: district.count,
-        max,
-        muted: district.count === 0,
-      })),
-    ),
-  )
-}
+  const distMax = Math.max(...districts.map((d) => d.count), 1)
+  const catTotal = stats.totals.places || 1
+  const catMax = Math.max(...stats.categories.map((c) => c.count), 1)
+  const contributors = stats.topContributors ?? []
+  const contribMax = Math.max(...contributors.map((c) => c.count), 1)
+  const topLiked = stats.topLiked ?? []
+  const actions = stats.recentActions ?? []
+  const q = stats.quality ?? {}
 
-function categoryCard(stats) {
-  const total = stats.totals.places || 1
-  const max = Math.max(...stats.categories.map((category) => category.count), 1)
-  return h('section', { class: 'dash-card' },
-    h('div', { class: 'dash-head' }, h('h2', {}, '内容构成'), h('span', { class: 'dash-sub' }, '按类别')),
-    h('div', { class: 'bar-list' },
-      ...stats.categories.map((category) => {
-        const meta = CATEGORY_META[category.key] ?? CATEGORY_META.food
-        const share = Math.round((category.count / total) * 100)
+  return [
+    dashCard('区域收录分布', `${districts.filter((d) => d.count > 0).length} 个区域有收录`, [
+      h('div', { class: 'bar-columns' }, ...districts.map((d) => barRow({ label: d.name, value: d.count, max: distMax, muted: d.count === 0 }))),
+    ], true),
+    dashCard('内容构成', '按类别', [
+      h('div', { class: 'bar-list' }, ...stats.categories.map((c) => {
+        const meta = CATEGORY_META[c.key] ?? CATEGORY_META.food
         return barRow({
           label: h('span', { class: 'bar-label-inner' }, icon(meta.icon, 15), meta.label),
-          value: category.count,
-          max,
-          suffix: ` · ${share}%`,
+          value: c.count,
+          max: catMax,
+          suffix: ` · ${Math.round((c.count / catTotal) * 100)}%`,
         })
-      }),
-    ),
-  )
-}
-
-function contributorsCard(stats) {
-  const items = stats.topContributors ?? []
-  const max = Math.max(...items.map((item) => item.count), 1)
-  return h('section', { class: 'dash-card' },
-    h('div', { class: 'dash-head' }, h('h2', {}, '主要贡献人'), h('span', { class: 'dash-sub' }, `共 ${formatNumber(stats.totals.contributors)} 位`)),
-    items.length === 0
-      ? h('p', { class: 'dash-empty' }, '还没有贡献人记录。')
-      : h('div', { class: 'bar-list' },
-        ...items.map((item, index) => h('div', { class: 'rank-row' },
-          h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
-          barRow({ label: item.name, value: item.count, max, suffix: ' 条' }),
-        )),
-      ),
-  )
-}
-
-function topLikedCard(stats) {
-  const items = stats.topLiked ?? []
-  return h('section', { class: 'dash-card' },
-    h('div', { class: 'dash-head' }, h('h2', {}, '群友人气榜'), h('span', { class: 'dash-sub' }, '按夯 / 拉 / 反馈')),
-    items.length === 0
-      ? h('p', { class: 'dash-empty' }, '还没有人气排行记录。')
-      : h('div', { class: 'ranked-list' },
-        ...items.map((item, index) => {
-          const feedback = feedbackTotals(item)
+      })),
+    ]),
+    dashCard('主要贡献人', `共 ${formatNumber(stats.totals.contributors)} 位`, [
+      contributors.length
+        ? h('div', { class: 'bar-list' }, ...contributors.map((item, i) => h('div', { class: 'rank-row' },
+          h('span', { class: 'rank-number' }, String(i + 1).padStart(2, '0')),
+          barRow({ label: item.name, value: item.count, max: contribMax, suffix: ' 条' }),
+        )))
+        : h('p', { class: 'dash-empty' }, '还没有贡献人记录。'),
+    ]),
+    dashCard('群友人气榜', '按夯 / 拉 / 反馈', [
+      topLiked.length
+        ? h('div', { class: 'ranked-list' }, ...topLiked.map((item, i) => {
+          const fb = feedbackTotals(item)
           return h('a', { class: 'ranked-item', href: `/place/${encodeURIComponent(item.id)}` },
-            h('span', { class: 'rank-number' }, String(index + 1).padStart(2, '0')),
+            h('span', { class: 'rank-number' }, String(i + 1).padStart(2, '0')),
             h('span', { class: 'ranked-main' },
               h('strong', {}, item.name),
               h('small', {}, [item.district, item.category === 'drink' || item.category === 'snack' ? item.item : item.dishes].filter(Boolean).join(' · ')),
             ),
             h('span', { class: 'ranked-stats' },
-              feedback.positive > 0 ? h('span', {}, `夯 ${formatNumber(feedback.positive)}`) : null,
-              feedback.negative > 0 ? h('span', {}, `拉 ${formatNumber(feedback.negative)}`) : null,
+              fb.positive > 0 ? h('span', {}, `夯 ${formatNumber(fb.positive)}`) : null,
+              fb.negative > 0 ? h('span', {}, `拉 ${formatNumber(fb.negative)}`) : null,
             ),
           )
-        }),
+        }))
+        : h('p', { class: 'dash-empty' }, '还没有人气排行记录。'),
+    ]),
+    dashCard('最近的群友互动', '来自原表互动登记', [
+      actions.length
+        ? h('div', { class: 'action-list' }, ...actions.map((a) => h('div', { class: 'action-row' },
+          h('span', { class: 'action-pill' }, a.action),
+          a.matchedPlaceId ? h('a', { href: `/place/${encodeURIComponent(a.matchedPlaceId)}` }, a.store) : h('span', {}, a.store),
+          a.district ? h('small', {}, a.district) : null,
+        )))
+        : h('p', { class: 'dash-empty' }, '还没有互动记录。'),
+    ]),
+    dashCard('数据质量', h('a', { class: 'text-link', href: '/about' }, '详细说明', icon('arrowRight', 13)), [
+      h('div', { class: 'quality-grid' },
+        ...[
+          [q.missingAddress, '条缺地址'],
+          [q.missingDishOrItem, '条缺推荐菜/品名'],
+          [q.missingRecommender, '条缺推荐人'],
+          [q.unnamedPlaces, '条未填店名'],
+          [q.duplicateWarningReports, '条避雷重复'],
+        ].map(([val, label]) => h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(val)), h('span', {}, label))),
       ),
-  )
-}
-
-function recentActionsCard(stats) {
-  const actions = stats.recentActions ?? []
-  return h('section', { class: 'dash-card' },
-    h('div', { class: 'dash-head' }, h('h2', {}, '最近的群友互动'), h('span', { class: 'dash-sub' }, '来自原表互动登记')),
-    actions.length === 0
-      ? h('p', { class: 'dash-empty' }, '还没有互动记录。')
-      : h('div', { class: 'action-list' },
-        ...actions.map((action) => h('div', { class: 'action-row' },
-          h('span', { class: 'action-pill' }, action.action),
-          action.matchedPlaceId
-            ? h('a', { href: `/place/${encodeURIComponent(action.matchedPlaceId)}` }, action.store)
-            : h('span', {}, action.store),
-          action.district ? h('small', {}, action.district) : null,
-        )),
-      ),
-  )
-}
-
-function qualityCard(stats) {
-  const quality = stats.quality ?? {}
-  return h('section', { class: 'dash-card' },
-    h('div', { class: 'dash-head' },
-      h('h2', {}, '数据质量'),
-      h('a', { class: 'text-link', href: '/about' }, '详细说明', icon('arrowRight', 13)),
-    ),
-    h('div', { class: 'quality-grid' },
-      h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(quality.missingAddress)), h('span', {}, '条缺地址')),
-      h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(quality.missingDishOrItem)), h('span', {}, '条缺推荐菜/品名')),
-      h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(quality.missingRecommender)), h('span', {}, '条缺推荐人')),
-      h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(quality.unnamedPlaces)), h('span', {}, '条未填店名')),
-      h('div', { class: 'quality-item' }, h('strong', {}, formatNumber(quality.duplicateWarningReports)), h('span', {}, '条避雷重复')),
-    ),
-    h('p', { class: 'quality-note' }, '页面按原始记录重新汇总；这些质量项来自入库时的快照统计。'),
-  )
+      h('p', { class: 'quality-note' }, '页面按原始记录重新汇总；这些质量项来自入库时的快照统计。'),
+    ]),
+  ]
 }
 
 export function render(container, ctx) {
   const pageRoot = h('div', { class: 'page container page--dashboard' })
   const content = h('div', { class: 'dashboard-content' }, skeletonBlock({ lines: 5 }))
   container.append(pageRoot)
-
   pageRoot.append(
-    h('header', { class: 'subpage-head' },
-      h('p', { class: 'eyebrow' }, '数据看板'),
-      h('h1', {}, '这张表长什么样'),
-      h('p', { class: 'page-lead' }, '把各个子表里的记录放在一起数一遍：谁在推荐、哪里店最多、大家都在踩什么坑。'),
-    ),
+    subpageHead('数据看板', '这张表长什么样', '把各个子表里的记录放在一起数一遍：谁在推荐、哪里店最多、大家都在踩什么坑。'),
     content,
   )
 
@@ -178,26 +135,13 @@ export function render(container, ctx) {
           kpiCard({ label: '群友夯', value: totalFeedback.positive, hint: praiseHint, iconName: 'thumbsUp', tone: 'good' }),
           kpiCard({ label: '避雷记录', value: totals.warnings, hint: `${formatNumber(totals.warningGroups)} 组`, iconName: 'alert', tone: 'danger' }),
         ),
-        h('div', { class: 'dashboard-grid' },
-          districtCard(stats),
-          categoryCard(stats),
-          contributorsCard(stats),
-          topLikedCard(stats),
-          recentActionsCard(stats),
-          qualityCard(stats),
-        ),
-        stats.about?.summaryNote
-          ? h('p', { class: 'dashboard-note' }, stats.about.summaryNote)
-          : null,
+        h('div', { class: 'dashboard-grid' }, ...buildCards(stats)),
+        stats.about?.summaryNote ? h('p', { class: 'dashboard-note' }, stats.about.summaryNote) : null,
       )
       ctx.markReady?.()
     } catch (error) {
       if (isAbortError(error) || ctx.signal.aborted) return
-      setChildren(content, errorState({
-        title: '数据看板加载失败',
-        description: error?.message || '请稍后再试。',
-        onRetry: () => { load() },
-      }))
+      setChildren(content, errorState({ title: '数据看板加载失败', description: error?.message || '请稍后再试。', onRetry: () => { load() } }))
       ctx.markReady?.()
     }
   }

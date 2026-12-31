@@ -9,93 +9,135 @@ export class ApiError extends Error {
   }
 }
 
+const PUBLIC_READ = /^\/api\/(bootstrap|meta|stats|tips|warnings|items|suggest|shop-options)(?:\/|$)/
+const FRESH_MS = 15_000
+const STALE_MS = 120_000
+const readCache = new Map()
+const inFlight = new Map()
+let epoch = 0
+
 function toQuery(params = {}) {
-  const search = new URLSearchParams()
-  for (const [key, value] of Object.entries(params)) {
-    if (value === undefined || value === null || value === '') continue
-    search.set(key, String(value))
-  }
-  const text = search.toString()
-  return text ? `?${text}` : ''
+  const s = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') s.set(k, String(v))
+  const q = s.toString()
+  return q ? `?${q}` : ''
 }
 
-async function request(path, { signal, params, method = 'GET', body } = {}) {
-  const headers = { Accept: 'application/json' }
-  let payload
-  if (method !== 'GET') {
-    headers['X-SZMS-CSRF'] = '1'
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json'
-      payload = JSON.stringify(body)
-    }
+function put(url, data) {
+  if (readCache.size >= 80 && !readCache.has(url)) readCache.delete(readCache.keys().next().value)
+  readCache.set(url, { data, ts: Date.now() })
+}
+
+function seed(url, data) {
+  put(url, data)
+  if (url === '/api/bootstrap' && data && typeof data === 'object') {
+    for (const k of ['meta', 'stats', 'tips', 'warnings']) if (data[k]) put(`/api/${k}`, data[k])
   }
-  let response
-  try {
-    response = await fetch(`${path}${toQuery(params)}`, {
-      signal,
-      method,
-      headers,
-      body: payload,
-      cache: 'no-store',
-    })
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error
+}
+
+function clearCache() {
+  epoch += 1
+  readCache.clear()
+  inFlight.clear()
+}
+
+const abortErr = () => new DOMException('Aborted', 'AbortError')
+
+function withSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortErr())
+  return new Promise((res, rej) => {
+    const onAbort = () => rej(abortErr())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); res(v) },
+      (e) => { signal.removeEventListener('abort', onAbort); rej(e) },
+    )
+  })
+}
+
+async function fetchJson(url, init) {
+  let res
+  try { res = await fetch(url, init) } catch (err) {
+    if (init.signal?.aborted || isAbortError(err)) throw err
     throw new ApiError('网络连接失败，请稍后再试。')
   }
-
-  let responseBody = null
-  try { responseBody = await response.json() } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error
+  let data = null
+  try { data = await res.json() } catch (err) {
+    if (init.signal?.aborted || isAbortError(err)) throw err
   }
-  if (!response.ok) {
-    const message = responseBody?.error?.message || `请求失败（${response.status}）`
-    throw new ApiError(message, response.status, responseBody)
-  }
-  if (responseBody === null) throw new ApiError('服务返回了无法解析的内容。', response.status)
-  return responseBody
+  if (!res.ok) throw new ApiError(data?.error?.message || `请求失败（${res.status}）`, res.status, data)
+  if (data === null) throw new ApiError('服务返回了无法解析的内容。', res.status)
+  return data
 }
 
+async function req(path, { signal, params, method = 'GET', body, fresh = false } = {}) {
+  const headers = { Accept: 'application/json' }
+  const url = `${path}${toQuery(params)}`
+  if (method !== 'GET') {
+    headers['X-SZMS-CSRF'] = '1'
+    let payload
+    if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body) }
+    const out = await fetchJson(url, { signal, method, headers, body: payload, cache: 'no-store' })
+    clearCache()
+    return out
+  }
+  if (!PUBLIC_READ.test(path)) return fetchJson(url, { signal, method, headers, cache: 'no-store' })
+
+  const hit = !fresh ? readCache.get(url) : null
+  const age = hit ? Date.now() - hit.ts : Infinity
+  if (hit && age < FRESH_MS) return hit.data
+
+  const load = () => {
+    const cur = !fresh ? inFlight.get(url) : null
+    if (cur) return cur
+    const start = epoch
+    const p = fetchJson(url, { method, headers, cache: fresh || start > 0 ? 'no-cache' : 'default' })
+      .then((d) => { if (epoch === start) seed(url, d); return d })
+      .finally(() => { if (inFlight.get(url) === p) inFlight.delete(url) })
+    inFlight.set(url, p)
+    return p
+  }
+  if (hit && age < STALE_MS) { load().catch(() => {}); return hit.data }
+  return withSignal(load(), signal)
+}
+
+const enc = encodeURIComponent
+const g0 = (p) => (o) => req(`/api${p}`, o)
+const g = (p, params, o) => req(`/api${p}`, { ...o, params })
+const p = (u, body, o) => req(`/api${u}`, { ...o, method: 'POST', ...(body !== undefined ? { body } : {}) })
+
 export const api = {
-  meta: (options) => request('/api/meta', options),
-  stats: (options) => request('/api/stats', options),
-  items: (params, options) => request('/api/items', { ...options, params }),
-  randomItem: (params, options) => request('/api/random', { ...options, params }),
-  item: (id, options) => request(`/api/items/${encodeURIComponent(id)}`, options),
-  suggest: (q, limit = 6, options) => request('/api/suggest', { ...options, params: { q, limit } }),
-  warnings: (q = '', options) => request('/api/warnings', { ...options, params: { q } }),
-  tips: (options) => request('/api/tips', options),
-  me: (options) => request('/api/auth/me', options),
-  authProviders: (options) => request('/api/auth/providers', options),
-  login: (code, options) => request('/api/auth/login', { ...options, method: 'POST', body: { code } }),
-  startWechat: (payload, options) => request('/api/auth/wechat/start', { ...options, method: 'POST', body: payload }),
-  generateLoginCode: (options) => request('/api/auth/login-code', { ...options, method: 'POST', body: {} }),
-  logout: (options) => request('/api/auth/logout', { ...options, method: 'POST' }),
-  shopOptions: (options) => request('/api/shop-options', options),
-  submissions: (params, options) => request('/api/submissions', { ...options, params }),
-  voteRecommendation: (recommendationId, value, options) => request(`/api/recommendations/${encodeURIComponent(recommendationId)}/vote`, {
-    ...options,
-    method: 'POST',
-    body: { value },
-  }),
-  checkinShop: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/checkin`, { ...options, method: 'POST' }),
-  saveReview: (shopId, content, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review`, { ...options, method: 'POST', body: { content } }),
-  withdrawReview: (shopId, options) => request(`/api/shops/${encodeURIComponent(shopId)}/review/withdraw`, { ...options, method: 'POST', body: {} }),
-  adminReviews: (options) => request('/api/admin/reviews', options),
-  setReviewVisibility: (reviewId, hidden, options) => request(`/api/admin/reviews/${encodeURIComponent(reviewId)}/visibility`, { ...options, method: 'POST', body: { hidden } }),
-  createSubmission: (kind, payload, options) => request('/api/submissions', { ...options, method: 'POST', body: { kind, payload } }),
-  reviewSubmission: (id, decision, note = '', options) => request(`/api/submissions/${encodeURIComponent(id)}/review`, { ...options, method: 'POST', body: { decision, note } }),
-  adminUsers: (options) => request('/api/admin/users', options),
-  adminCreateUser: (payload, options) => request('/api/admin/users', { ...options, method: 'POST', body: payload }),
-  adminResetLoginCode: (userId, options) => request(`/api/admin/users/${encodeURIComponent(userId)}/login-code`, {
-    ...options,
-    method: 'POST',
-    body: {},
-  }),
-  adminUpdateUserRole: (userId, role, options) => request(`/api/admin/users/${encodeURIComponent(userId)}/role`, { ...options, method: 'POST', body: { role } }),
-  adminSyncStatus: (options) => request('/api/admin/sync', options),
-  adminTriggerSync: (payload, options) => request('/api/admin/sync', {
-    ...options,
-    method: 'POST',
-    ...(payload !== undefined ? { body: payload } : {}),
-  }),
+  clearCache,
+  bootstrap: g0('/bootstrap'),
+  meta: g0('/meta'),
+  stats: g0('/stats'),
+  items: (q, o) => g('/items', q, o),
+  randomItem: (q, o) => g('/random', q, o),
+  item: (id, o) => req(`/api/items/${enc(id)}`, o),
+  suggest: (q, limit = 6, o) => g('/suggest', { q, limit }, o),
+  warnings: (q = '', o) => g('/warnings', { q }, o),
+  tips: g0('/tips'),
+  me: g0('/auth/me'),
+  authProviders: g0('/auth/providers'),
+  login: (code, o) => p('/auth/login', { code }, o),
+  startWechat: (b, o) => p('/auth/wechat/start', b, o),
+  generateLoginCode: (o) => p('/auth/login-code', {}, o),
+  logout: (o) => p('/auth/logout', undefined, o),
+  shopOptions: g0('/shop-options'),
+  submissions: (q, o) => g('/submissions', q, o),
+  voteRecommendation: (id, value, o) => p(`/recommendations/${enc(id)}/vote`, { value }, o),
+  checkinShop: (id, o) => p(`/shops/${enc(id)}/checkin`, undefined, o),
+  saveReview: (id, content, o) => p(`/shops/${enc(id)}/review`, { content }, o),
+  withdrawReview: (id, o) => p(`/shops/${enc(id)}/review/withdraw`, {}, o),
+  adminReviews: g0('/admin/reviews'),
+  setReviewVisibility: (id, hidden, o) => p(`/admin/reviews/${enc(id)}/visibility`, { hidden }, o),
+  createSubmission: (kind, payload, o) => p('/submissions', { kind, payload }, o),
+  reviewSubmission: (id, decision, note = '', o) => p(`/submissions/${enc(id)}/review`, { decision, note }, o),
+  adminUsers: g0('/admin/users'),
+  adminCreateUser: (b, o) => p('/admin/users', b, o),
+  adminResetLoginCode: (id, o) => p(`/admin/users/${enc(id)}/login-code`, {}, o),
+  adminUpdateUserRole: (id, role, o) => p(`/admin/users/${enc(id)}/role`, { role }, o),
+  adminSyncStatus: g0('/admin/sync'),
+  adminTriggerSync: (b, o) => p('/admin/sync', b, o),
 }

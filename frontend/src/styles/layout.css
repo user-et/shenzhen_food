@@ -14,7 +14,6 @@
 }
 
 .site-header.is-scrolled {
-  background: color-mix(in srgb, var(--ui-bg) 92%, transparent);
   border-bottom-color: color-mix(in srgb, var(--ui-text) 10%, transparent);
   box-shadow: 0 2px 10px color-mix(in srgb, #000 7%, transparent);
 }
@@ -53,28 +52,9 @@
   box-shadow: 0 7px 18px color-mix(in srgb, var(--ui-brand) 26%, transparent);
 }
 
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.1;
-}
-
-.brand-text strong {
-  font-family: var(--ui-font-display);
-  font-size: 18px;
-  letter-spacing: 0.03em;
-}
-
-.brand-text small {
-  margin-top: 4px;
-  color: var(--ui-text-dim);
-  font-size: 10px;
-  letter-spacing: 0.14em;
-}
-
-.site-header.is-overlay:not(.is-scrolled) .brand-text small {
-  color: var(--ui-hero-muted);
-}
+.brand-text { display: flex; flex-direction: column; line-height: 1.1; }
+.brand-text strong { font-family: var(--ui-font-display); font-size: 18px; letter-spacing: 0.03em; }
+.brand-text small { margin-top: 4px; color: var(--ui-text-dim); font-size: 10px; letter-spacing: 0.14em; }
 
 .main-nav {
   display: flex;
@@ -110,23 +90,15 @@
 }
 
 .nav-link:hover,
-.nav-link.is-active {
-  color: var(--ui-text);
-}
-
+.nav-link.is-active { color: var(--ui-text); }
 .nav-link:hover::after,
-.nav-link.is-active::after {
-  transform: scaleX(1);
-}
+.nav-link.is-active::after { transform: scaleX(1); }
 
-.site-header.is-overlay:not(.is-scrolled) .nav-link {
-  color: var(--ui-hero-muted);
-}
+.site-header.is-overlay:not(.is-scrolled) .brand-text small,
+.site-header.is-overlay:not(.is-scrolled) .nav-link { color: var(--ui-hero-muted); }
 
 .site-header.is-overlay:not(.is-scrolled) .nav-link:hover,
-.site-header.is-overlay:not(.is-scrolled) .nav-link.is-active {
-  color: var(--ui-hero-text);
-}
+.site-header.is-overlay:not(.is-scrolled) .nav-link.is-active { color: var(--ui-hero-text); }
 
 .header-actions {
   display: flex;
@@ -135,25 +107,9 @@
   margin-left: 4px;
 }
 
-.theme-toggle {
-  position: relative;
-}
-
-.theme-icon-sun {
-  display: none;
-}
-
-.theme-icon-moon {
-  display: inline-block;
-}
-
-[data-theme="dark"] .theme-icon-sun {
-  display: inline-block;
-}
-
-[data-theme="dark"] .theme-icon-moon {
-  display: none;
-}
+.theme-toggle { position: relative; }
+.theme-icon-sun, [data-theme="dark"] .theme-icon-moon { display: none; }
+.theme-icon-moon, [data-theme="dark"] .theme-icon-sun { display: inline-block; }
 
 /* Mobile primary navigation */
 .bottom-nav {
@@ -184,10 +140,7 @@
   pointer-events: none;
   transition: left 0.28s cubic-bezier(0.2, 0.8, 0.25, 1), width 0.28s cubic-bezier(0.2, 0.8, 0.25, 1), opacity 0.2s ease;
 }
-
-.bottom-nav-indicator.no-transition {
-  transition: none;
-}
+.bottom-nav-indicator.no-transition { transition: none; }
 
 .bottom-nav-link {
   display: flex;
@@ -205,14 +158,8 @@
   white-space: nowrap;
   transition: color 0.2s ease, transform 0.16s ease;
 }
-
-.bottom-nav-link.is-active {
-  color: var(--ui-brand);
-}
-
-.bottom-nav-link:active {
-  transform: scale(0.94);
-}
+.bottom-nav-link.is-active { color: var(--ui-brand); }
+.bottom-nav-link:active { transform: scale(0.94); }
 
 .site-footer {
   margin-top: clamp(36px, 6vw, 76px);
@@ -229,32 +176,11 @@
   gap: 28px;
 }
 
-.footer-brand {
-  max-width: 390px;
-}
-
-.brand--footer .brand-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: 10px;
-}
-
-.brand--footer .brand-text strong {
-  font-size: 17px;
-}
-
-.footer-brand p {
-  margin-top: 10px;
-  color: var(--ui-text-dim);
-  font-size: 13px;
-}
-
-.footer-brand .footer-note {
-  margin-top: 6px;
-  color: var(--ui-text-faint);
-  font-size: 12px;
-  line-height: 1.7;
-}
+.footer-brand { max-width: 390px; }
+.brand--footer .brand-mark { width: 30px; height: 30px; border-radius: 10px; }
+.brand--footer .brand-text strong { font-size: 17px; }
+.footer-brand p { margin-top: 10px; color: var(--ui-text-dim); font-size: 13px; }
+.footer-brand .footer-note { margin-top: 6px; color: var(--ui-text-faint); font-size: 12px; line-height: 1.7; }
 
 .footer-nav {
   display: flex;
@@ -263,7 +189,6 @@
   gap: 10px 20px;
   max-width: 430px;
 }
-
 .footer-nav a {
   display: inline-flex;
   align-items: center;
@@ -272,10 +197,7 @@
   font-size: 13px;
   transition: color 0.2s ease;
 }
-
-.footer-nav a:hover {
-  color: var(--ui-brand);
-}
+.footer-nav a:hover { color: var(--ui-brand); }
 
 .footer-top {
   min-height: 36px;
@@ -288,7 +210,6 @@
   background: color-mix(in srgb, var(--ui-text) 3%, var(--ui-surface));
   transition: color 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
 }
-
 .footer-top:hover {
   color: var(--ui-text);
   border-color: color-mix(in srgb, var(--ui-text) 25%, transparent);
@@ -296,64 +217,23 @@
 }
 
 @media (max-width: 1120px) {
-  .nav-link {
-    padding-inline: 8px;
-    font-size: 12.5px;
-  }
-
-  .nav-link::after {
-    left: 8px;
-    right: 8px;
-  }
+  .nav-link { padding-inline: 8px; font-size: 12.5px; }
+  .nav-link::after { left: 8px; right: 8px; }
 }
 
 @media (max-width: 900px) {
-  .main-nav {
-    display: none;
-  }
-
-  .bottom-nav {
-    display: flex;
-  }
-
-  body {
-    padding-bottom: calc(var(--ui-bottom-nav-h) + env(safe-area-inset-bottom));
-  }
-
-  .footer-top {
-    margin-left: 0;
-  }
+  .main-nav { display: none; }
+  .bottom-nav { display: flex; }
+  body { padding-bottom: calc(var(--ui-bottom-nav-h) + env(safe-area-inset-bottom)); }
+  .footer-top { margin-left: 0; }
 }
 
 @media (max-width: 640px) {
-  :root {
-    --ui-header-h: 60px;
-  }
-
-  .header-inner {
-    gap: 10px;
-  }
-
-  .brand-text small {
-    display: none;
-  }
-
-  .brand-text strong {
-    font-size: 17px;
-  }
-
-  .brand-mark {
-    width: 32px;
-    height: 32px;
-    border-radius: 11px;
-  }
-
-  .footer-inner {
-    flex-direction: column;
-    gap: 20px;
-  }
-
-  .footer-nav {
-    gap: 10px 16px;
-  }
+  :root { --ui-header-h: 60px; }
+  .header-inner { gap: 10px; }
+  .brand-text small { display: none; }
+  .brand-text strong { font-size: 17px; }
+  .brand-mark { width: 32px; height: 32px; border-radius: 11px; }
+  .footer-inner { flex-direction: column; gap: 20px; }
+  .footer-nav { gap: 10px 16px; }
 }

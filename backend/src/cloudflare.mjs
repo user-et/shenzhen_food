@@ -5,6 +5,7 @@
  * without requiring nodejs_compat.
  */
 import { DEFAULT_DOC_ID } from '../../database/lib/sheet-fetch-web.mjs'
+import { createCatalogStore, invalidateCatalogStore } from './catalog-cache.mjs'
 import { randomBase64Url } from './crypto.mjs'
 import { createD1Adapter } from './db-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
@@ -16,6 +17,7 @@ import { createR2Backup } from './r2-backup.mjs'
 import { syncSheetToDatabase } from './sheet-sync.mjs'
 import {
   CSP,
+  DEFAULT_CF_PUBLIC_CACHE_CONTROL,
   DEFAULT_GUEST_MINT_LIMIT,
   DEFAULT_GUEST_MINT_WINDOW_MS,
   DEFAULT_GUEST_WRITE_LIMIT,
@@ -23,17 +25,38 @@ import {
   SECURITY_HEADERS,
   createFetchHandler,
   hasFileExtension,
+  hasViewerCookieHeader,
   isBlockedStaticPath,
+  matchEdgeCacheResponse,
+  matchPublicCatalogRoute,
+  parseNonNegativeInt,
 } from './app.mjs'
 
 // Plain-data isolate-level caches (never store in-flight Promises / I/O handles across requests).
 const WORKER_MAP_MEMORY_CACHE = new Map()
 const WORKER_RATE_LIMITER = createRateLimiter()
+const WORKER_CATALOG_STORES = new WeakMap()
+const WORKER_EDGE_CACHE_KEYS = new WeakMap()
 // Lazily initialized inside request handler (never at module top-level, complying with Workers V8 startup rules).
 let workerEphemeralGuestSecret = null
 let workerWarnedMissingGuestSecret = false
 const BACKUP_CRON = '0 3 * * *'
 const AUTO_SYNC_CRON = '0 */6 * * *'
+
+function getOrCreateWeak(map, key, factory) {
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return factory()
+  let value = map.get(key)
+  if (!value) {
+    value = factory()
+    map.set(key, value)
+  }
+  return value
+}
+
+function resolveDefaultEdgeCache(overrides) {
+  if (overrides?.edgeCache !== undefined) return overrides.edgeCache
+  try { return globalThis.caches?.default ?? null } catch { return null }
+}
 
 function resolveWorkerGuestSecret(env, overrides) {
   const explicit = overrides.guestSecret ?? env?.SZMS_GUEST_SECRET ?? ''
@@ -48,10 +71,11 @@ function resolveWorkerGuestSecret(env, overrides) {
   return workerEphemeralGuestSecret
 }
 
-function parsePositiveInt(value, fallback) {
-  if (value === undefined || value === null || value === '') return fallback
-  const parsed = Number.parseInt(String(value), 10)
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+function plainText(status, text, headOnly) {
+  return new Response(headOnly ? null : text, {
+    status,
+    headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
+  })
 }
 
 function withSecurityHeaders(response) {
@@ -59,24 +83,28 @@ function withSecurityHeaders(response) {
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
     if (!headers.has(key)) headers.set(key, value)
   }
-  const contentType = headers.get('content-type') ?? ''
-  if (contentType.toLowerCase().startsWith('text/html') && !headers.has('Content-Security-Policy')) {
+  if ((headers.get('content-type') ?? '').toLowerCase().startsWith('text/html') && !headers.has('Content-Security-Policy')) {
     headers.set('Content-Security-Policy', CSP)
   }
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  })
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+function runWithWaitUntil(ctx, fn) {
+  const promise = fn()
+  if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(promise)
+  return promise
 }
 
 function buildAppFromEnv(env, overrides = {}) {
   const adapter = overrides.adapter ?? createD1Adapter(env?.DB)
-  const repository = createAsyncRepository(adapter)
+  const catalogStore = overrides.catalogStore ?? getOrCreateWeak(WORKER_CATALOG_STORES, env?.DB ?? overrides.adapter, createCatalogStore)
+  const edgeCache = resolveDefaultEdgeCache(overrides)
+  const edgeCacheKeys = getOrCreateWeak(WORKER_EDGE_CACHE_KEYS, edgeCache, () => new Set())
+  const repository = createAsyncRepository(adapter, { catalogStore })
   const community = createAsyncCommunityStore(adapter)
   const r2 = env?.R2 ?? null
-  const backupKeepDays = parsePositiveInt(env?.SZMS_BACKUP_KEEP_DAYS, 30)
-  const mapCacheTtlSeconds = parsePositiveInt(env?.SZMS_MAP_CACHE_TTL_SECONDS, 30 * 24 * 60 * 60)
+  const backupKeepDays = parseNonNegativeInt(env?.SZMS_BACKUP_KEEP_DAYS, 30)
+  const mapCacheTtlSeconds = parseNonNegativeInt(env?.SZMS_MAP_CACHE_TTL_SECONDS, 30 * 24 * 60 * 60)
 
   const mapResolver = overrides.mapResolver ?? createBaiduMapResolver({
     fetchImpl: overrides.fetchImpl ?? globalThis.fetch,
@@ -86,32 +114,27 @@ function buildAppFromEnv(env, overrides = {}) {
   })
 
   const wechatClient = overrides.wechatClient ?? createWechatClient({
-    serviceAccount: {
-      appId: env?.SZMS_WECHAT_SERVICE_APP_ID,
-      appSecret: env?.SZMS_WECHAT_SERVICE_APP_SECRET,
-    },
-    websiteApp: {
-      appId: env?.SZMS_WECHAT_WEBSITE_APP_ID,
-      appSecret: env?.SZMS_WECHAT_WEBSITE_APP_SECRET,
-    },
+    serviceAccount: { appId: env?.SZMS_WECHAT_SERVICE_APP_ID, appSecret: env?.SZMS_WECHAT_SERVICE_APP_SECRET },
+    websiteApp: { appId: env?.SZMS_WECHAT_WEBSITE_APP_ID, appSecret: env?.SZMS_WECHAT_WEBSITE_APP_SECRET },
     fetchImpl: overrides.wechatFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
+  const autoSync = String(env?.SZMS_AUTO_SYNC ?? '0') === '1'
   const syncConfig = {
     docId: env?.SZMS_SYNC_DOC_ID || DEFAULT_DOC_ID,
     cookie: env?.TENCENT_DOCS_COOKIE || '',
-    autoSyncEnabled: String(env?.SZMS_AUTO_SYNC ?? '0') === '1',
-    intervalHours: String(env?.SZMS_AUTO_SYNC ?? '0') === '1' ? 6 : null,
+    autoSyncEnabled: autoSync,
+    intervalHours: autoSync ? 6 : null,
     fetchImpl: overrides.syncFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
     lockKey: overrides.syncLockKey ?? 'cloudflare-d1',
     ...(overrides.syncMaxStatements !== undefined ? { maxStatements: overrides.syncMaxStatements } : {}),
   }
 
   const guestRateLimits = overrides.guestRateLimits ?? {
-    mintLimit: parsePositiveInt(env?.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
-    mintWindowMs: parsePositiveInt(env?.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
-    writeLimit: parsePositiveInt(env?.SZMS_GUEST_WRITE_LIMIT, DEFAULT_GUEST_WRITE_LIMIT),
-    writeWindowMs: parsePositiveInt(env?.SZMS_GUEST_WRITE_WINDOW_MS, DEFAULT_GUEST_WRITE_WINDOW_MS),
+    mintLimit: parseNonNegativeInt(env?.SZMS_GUEST_MINT_LIMIT, DEFAULT_GUEST_MINT_LIMIT),
+    mintWindowMs: parseNonNegativeInt(env?.SZMS_GUEST_MINT_WINDOW_MS, DEFAULT_GUEST_MINT_WINDOW_MS),
+    writeLimit: parseNonNegativeInt(env?.SZMS_GUEST_WRITE_LIMIT, DEFAULT_GUEST_WRITE_LIMIT),
+    writeWindowMs: parseNonNegativeInt(env?.SZMS_GUEST_WRITE_WINDOW_MS, DEFAULT_GUEST_WRITE_WINDOW_MS),
   }
 
   const app = createFetchHandler({
@@ -132,6 +155,9 @@ function buildAppFromEnv(env, overrides = {}) {
     trustForwardedFor: true,
     turnstileSecretKey: overrides.turnstileSecretKey ?? env?.SZMS_TURNSTILE_SECRET_KEY ?? '',
     turnstileFetchImpl: overrides.turnstileFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
+    edgeCache,
+    edgeCacheKeys,
+    publicCacheControl: overrides.publicCacheControl ?? DEFAULT_CF_PUBLIC_CACHE_CONTROL,
   })
 
   return { app, adapter, r2, backupKeepDays, syncConfig }
@@ -142,14 +168,13 @@ function buildAppFromEnv(env, overrides = {}) {
  * Cloudflare Pages Functions (`onRequest`).
  */
 export async function handleCloudflareRequest(request, env, ctx = null, overrides = {}) {
+  const method = (request.method ?? 'GET').toUpperCase()
+  const headOnly = method === 'HEAD'
   let url
   try {
     url = new URL(request.url)
   } catch {
-    return new Response(request.method === 'HEAD' ? null : 'Bad request', {
-      status: 400,
-      headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
-    })
+    return plainText(400, 'Bad request', headOnly)
   }
 
   const pathname = url.pathname
@@ -159,25 +184,30 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
   if (isApi || isMap) {
     if (!env?.DB && !overrides.adapter) {
       return new Response(
-        request.method === 'HEAD'
-          ? null
-          : JSON.stringify({ error: { code: 'db_not_configured', message: '未配置 Cloudflare D1 绑定 (DB)' } }),
-        {
-          status: 500,
-          headers: {
-            ...SECURITY_HEADERS,
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        },
+        headOnly ? null : JSON.stringify({ error: { code: 'db_not_configured', message: '未配置 Cloudflare D1 绑定 (DB)' } }),
+        { status: 500, headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } },
       )
     }
-    const { app } = buildAppFromEnv(env, overrides)
-    return app.fetch(request, ctx)
+
+    if (
+      isApi
+      && (method === 'GET' || headOnly)
+      && matchPublicCatalogRoute(url)
+      && !hasViewerCookieHeader(request.headers.get('cookie'))
+    ) {
+      const edgeHit = await matchEdgeCacheResponse(
+        resolveDefaultEdgeCache(overrides),
+        url.href,
+        request.headers.get('if-none-match'),
+        headOnly,
+      )
+      if (edgeHit) return edgeHit
+    }
+
+    return buildAppFromEnv(env, overrides).app.fetch(request, ctx)
   }
 
-  const headOnly = (request.method ?? 'GET').toUpperCase() === 'HEAD'
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
+  if (method !== 'GET' && !headOnly) {
     return new Response(
       JSON.stringify({ error: { code: 'method_not_allowed', message: '只支持 GET / HEAD' } }),
       {
@@ -193,40 +223,20 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
   }
 
   let decodedPath
-  try {
-    decodedPath = decodeURIComponent(pathname)
-  } catch {
-    return new Response(headOnly ? null : 'Bad request', {
-      status: 400,
-      headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
-    })
-  }
-
-  if (decodedPath.includes('\0') || isBlockedStaticPath(decodedPath)) {
-    return new Response(headOnly ? null : 'Not found', {
-      status: 404,
-      headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
-    })
-  }
+  try { decodedPath = decodeURIComponent(pathname) } catch { return plainText(400, 'Bad request', headOnly) }
+  if (decodedPath.includes('\0') || isBlockedStaticPath(decodedPath)) return plainText(404, 'Not found', headOnly)
 
   if (env?.ASSETS && typeof env.ASSETS.fetch === 'function') {
     const assetResponse = await env.ASSETS.fetch(request)
     if (hasFileExtension(decodedPath)) {
-      const contentType = (assetResponse.headers.get('content-type') ?? '').toLowerCase()
-      const isHtml = contentType.startsWith('text/html')
-      const requestedHtml = /\.html?$/i.test(decodedPath)
-      if (assetResponse.status === 404 || (isHtml && !requestedHtml)) {
-        return new Response(headOnly ? null : 'Not found', {
-          status: 404,
-          headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
-        })
+      const isHtml = (assetResponse.headers.get('content-type') ?? '').toLowerCase().startsWith('text/html')
+      if (assetResponse.status === 404 || (isHtml && !/\.html?$/i.test(decodedPath))) {
+        return plainText(404, 'Not found', headOnly)
       }
       return withSecurityHeaders(assetResponse)
     }
 
-    if (assetResponse.status !== 404) {
-      return withSecurityHeaders(assetResponse)
-    }
+    if (assetResponse.status !== 404) return withSecurityHeaders(assetResponse)
 
     // Extensionless SPA route fallback (not_found_handling = "none").
     // Try `/` first because Workers Static Assets' default html_handling
@@ -235,16 +245,11 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
       const shellResponse = await env.ASSETS.fetch(
         new Request(new URL(fallbackPath, request.url), { method: headOnly ? 'HEAD' : 'GET' }),
       )
-      if (shellResponse.status === 200) {
-        return withSecurityHeaders(shellResponse)
-      }
+      if (shellResponse.status === 200) return withSecurityHeaders(shellResponse)
     }
   }
 
-  return new Response(headOnly ? null : 'Not found', {
-    status: 404,
-    headers: { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' },
-  })
+  return plainText(404, 'Not found', headOnly)
 }
 
 /**
@@ -267,7 +272,7 @@ export async function handleCloudflareScheduled(controller, env, ctx = null, ove
       return null
     }
     const adapter = overrides.adapter ?? createD1Adapter(env.DB)
-    const run = async () => {
+    return runWithWaitUntil(ctx, async () => {
       const result = await syncSheetToDatabase(adapter, {
         docId: env?.SZMS_SYNC_DOC_ID || DEFAULT_DOC_ID,
         cookie: env?.TENCENT_DOCS_COOKIE || '',
@@ -276,25 +281,31 @@ export async function handleCloudflareScheduled(controller, env, ctx = null, ove
         lockKey: overrides.syncLockKey ?? 'cloudflare-d1',
         ...(overrides.syncMaxStatements !== undefined ? { maxStatements: overrides.syncMaxStatements } : {}),
       })
+      if (result?.changed) {
+        const key = env?.DB ?? overrides.adapter
+        if (key && WORKER_CATALOG_STORES.has(key)) invalidateCatalogStore(WORKER_CATALOG_STORES.get(key))
+        const edgeCache = resolveDefaultEdgeCache(overrides)
+        if (edgeCache && typeof edgeCache.delete === 'function') {
+          const tracked = getOrCreateWeak(WORKER_EDGE_CACHE_KEYS, edgeCache, () => new Set())
+          const urls = [...tracked]
+          tracked.clear()
+          await Promise.allSettled(
+            urls.map((targetUrl) => Promise.resolve(edgeCache.delete(new Request(targetUrl, { method: 'GET' }))).catch(() => false)),
+          )
+        }
+      }
       console.log(
         `[szms] scheduled sync (${result.docId}): status=${result.status}, `
         + `shops=+${result.summary.shops.inserted}/~${result.summary.shops.updated}/-${result.summary.shops.hidden}, `
         + `statements=${result.summary.statementCount}`,
       )
       return { task: 'sync', ...result }
-    }
-    if (typeof ctx?.waitUntil === 'function') {
-      const promise = run()
-      ctx.waitUntil(promise)
-      return promise
-    }
-    return run()
+    })
   }
 
   if (cron && cron !== BACKUP_CRON) {
     console.log(`[szms] unrecognized cron "${cron}", defaulting to R2 backup`)
   }
-
   if (!env?.DB && !overrides.adapter) {
     console.error('[szms] scheduled backup skipped: missing DB binding')
     return null
@@ -305,17 +316,10 @@ export async function handleCloudflareScheduled(controller, env, ctx = null, ove
   }
 
   const adapter = overrides.adapter ?? createD1Adapter(env.DB)
-  const keepDays = parsePositiveInt(env?.SZMS_BACKUP_KEEP_DAYS, 30)
-  const run = async () => {
+  const keepDays = parseNonNegativeInt(env?.SZMS_BACKUP_KEEP_DAYS, 30)
+  return runWithWaitUntil(ctx, async () => {
     const result = await createR2Backup(adapter, env.R2, { keepDays, source: 'd1' })
     console.log(`[szms] scheduled R2 backup: ${result.key} (${result.bytes} bytes, pruned ${result.removed.length})`)
     return result
-  }
-
-  if (typeof ctx?.waitUntil === 'function') {
-    const promise = run()
-    ctx.waitUntil(promise)
-    return promise
-  }
-  return run()
+  })
 }

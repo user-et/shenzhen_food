@@ -3,82 +3,57 @@ import { h, isAbortError, setChildren } from '../lib/dom.js'
 import { icon } from '../lib/icons.js'
 import { CATEGORY_META, formatNumber } from '../lib/format.js'
 import { summarizeDistrictBoard } from '../lib/districtBoard.js'
+import { createPickerLauncher, sectionHead } from '../lib/page.js'
 import { countRoll } from '../components/countRoll.js'
 import { createAutocomplete } from '../components/autocomplete.js'
+import { createSearchBox } from '../components/searchBox.js'
 import { errorState } from '../components/states.js'
 
-function statPlaceholder(label) {
-  return h('div', { class: 'home-stat' },
-    h('span', { class: 'home-stat-label' }, label),
-    h('span', { class: 'home-stat-value' }, '—'),
-  )
-}
+const STAT_LABELS = ['收录店铺', '覆盖区域', '群友贡献人', '避雷提醒']
+const QUICK_TERMS = ['潮汕', '自助', '烧烤', '麻辣烫', '火锅']
 
 function mastheadSection(ctx, { onPick } = {}) {
   const stats = h('div', { class: 'home-stats', 'aria-label': '站点实时概览' },
-    statPlaceholder('收录店铺'),
-    statPlaceholder('覆盖区域'),
-    statPlaceholder('群友贡献人'),
-    statPlaceholder('避雷提醒'),
+    ...STAT_LABELS.map((label) => h('div', { class: 'home-stat' },
+      h('span', { class: 'home-stat-label' }, label),
+      h('span', { class: 'home-stat-value' }, '—'),
+    )),
   )
 
-  const input = h('input', {
-    type: 'search',
-    name: 'q',
-    placeholder: '搜店名、菜名、地址，比如「潮汕牛肉」',
-    'aria-label': '搜索深圳美食',
-    enterkeyhint: 'search',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  })
-
-  function submitSearch(raw) {
+  const submitSearch = (raw) => {
     const q = String(raw ?? '').trim()
     ctx.navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
   }
-
-  const form = h('form', {
-    class: 'search-box search-box--masthead',
-    role: 'search',
-    onsubmit: (event) => {
-      event.preventDefault()
-      submitSearch(input.value)
-    },
-  },
-  h('div', { class: 'search-field' },
-    icon('search', 19, 'search-leading'),
-    input,
-    h('button', { class: 'search-submit', type: 'submit' }, icon('search', 16), h('span', {}, '搜一下')),
-  ))
-
+  const { form, input } = createSearchBox({
+    variant: 'masthead',
+    buttonText: '搜一下',
+    leadingSize: 19,
+    submitSize: 16,
+    onSubmit: submitSearch,
+  })
   createAutocomplete({
     input,
     host: form,
     signal: ctx.signal,
     ariaLabel: '搜索深圳美食',
-    onSelect: (suggestion) => {
-      submitSearch(suggestion.value ?? suggestion.label ?? suggestion.name ?? input.value)
-    },
+    onSelect: (s) => submitSearch(s.value ?? s.label ?? s.name ?? input.value),
   })
-
-  const quickTerms = ['潮汕', '自助', '烧烤', '麻辣烫', '火锅']
-  const pickerButton = h('button', {
-    class: 'chip chip--quick chip--quick-picker',
-    type: 'button',
-    'aria-label': '今天吃什么，帮我抽一家',
-    'aria-haspopup': 'dialog',
-    'aria-expanded': 'false',
-    onclick: (event) => onPick?.(event.currentTarget),
-  }, icon('sparkle', 13), '今天吃什么')
 
   const quickRow = h('div', { class: 'home-quick-row' },
     h('span', { class: 'home-quick-label' }, '热搜'),
-    ...quickTerms.map((term) => h('button', {
+    ...QUICK_TERMS.map((term) => h('button', {
       class: 'chip chip--quick',
       type: 'button',
       onclick: () => ctx.navigate(`/explore?q=${encodeURIComponent(term)}`),
     }, term)),
-    pickerButton,
+    h('button', {
+      class: 'chip chip--quick chip--quick-picker',
+      type: 'button',
+      'aria-label': '今天吃什么，帮我抽一家',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': 'false',
+      onclick: (event) => onPick?.(event.currentTarget),
+    }, icon('sparkle', 13), '今天吃什么'),
     h('a', { class: 'home-warn-link', href: '/warnings' }, icon('alert', 14), h('span', {}, '先避个雷'), icon('arrowRight', 13)),
   )
 
@@ -93,18 +68,7 @@ function mastheadSection(ctx, { onPick } = {}) {
     ),
     h('div', { class: 'home-search-bar' }, form, quickRow),
   )
-
   return { masthead, stats }
-}
-
-function sectionHead({ id, title, description, action }) {
-  return h('div', { class: 'section-head' },
-    h('div', {},
-      h('h2', { class: 'section-title', id }, title),
-      description ? h('p', { class: 'section-description' }, description) : null,
-    ),
-    action ?? null,
-  )
 }
 
 function districtBoardSkeleton() {
@@ -120,53 +84,28 @@ function districtBoardSkeleton() {
   )
 }
 
-function districtTile(district) {
-  const empty = district.count === 0
+function districtTile(d) {
+  const empty = d.count === 0
   return h('a', {
     class: 'district-tile',
-    href: `/explore?district=${encodeURIComponent(district.name)}`,
-    dataset: {
-      density: district.density,
-      empty: empty ? 'true' : 'false',
-    },
+    href: `/explore?district=${encodeURIComponent(d.name)}`,
+    dataset: { density: d.density, empty: String(empty) },
   },
   h('div', { class: 'district-tile-top' },
-    h('span', { class: 'district-tile-name' }, district.name),
-    district.isTop
+    h('span', { class: 'district-tile-name' }, d.name),
+    d.isTop
       ? h('span', { class: 'district-tile-badge' }, '最热')
-      : h('span', { class: 'district-tile-share' }, empty ? '待补充' : `占 ${district.share}%`),
+      : h('span', { class: 'district-tile-share' }, empty ? '待补充' : `占 ${d.share}%`),
   ),
   h('div', { class: 'district-tile-metric' },
     empty
       ? h('span', { class: 'district-tile-empty' }, '暂无收录')
-      : h('span', { class: 'district-tile-count' },
-        h('strong', {}, formatNumber(district.count)),
-        h('small', {}, '家'),
-      ),
-    district.isTop ? h('span', { class: 'district-tile-sub' }, `占 ${district.share}%`) : null,
+      : h('span', { class: 'district-tile-count' }, h('strong', {}, formatNumber(d.count)), h('small', {}, '家')),
+    d.isTop ? h('span', { class: 'district-tile-sub' }, `占 ${d.share}%`) : null,
   ),
   h('div', { class: 'district-tile-bar', 'aria-hidden': 'true' },
-    h('span', { class: 'district-tile-fill', style: { '--bar': `${district.ratio}%` } }),
-  ),
-  )
-}
-
-function districtExtraCard(district) {
-  const empty = district.count === 0
-  return h('a', {
-    class: 'district-extra-card',
-    href: `/explore?district=${encodeURIComponent(district.name)}`,
-    dataset: { empty: empty ? 'true' : 'false' },
-  },
-  h('span', { class: 'district-extra-main' },
-    h('strong', { class: 'district-extra-name' }, district.name),
-    h('span', { class: 'district-extra-note' }, district.note),
-  ),
-  h('span', { class: 'district-extra-right' },
-    h('span', { class: 'district-extra-count' }, empty ? '暂无收录' : `${formatNumber(district.count)} 家`),
-    icon('arrowRight', 14, 'district-extra-arrow'),
-  ),
-  )
+    h('span', { class: 'district-tile-fill', style: { '--bar': `${d.ratio}%` } }),
+  ))
 }
 
 function districtBoardSection(meta) {
@@ -175,7 +114,6 @@ function districtBoardSection(meta) {
     h('a', { class: 'text-link', href: '/explore?category=food' }, '全部美食', icon('arrowRight', 14)),
     h('a', { class: 'text-link text-link--muted', href: '/explore' }, '全部检索', icon('arrowRight', 14)),
   )
-
   return h('section', { class: 'home-section district-board', 'aria-labelledby': 'districts-board-title' },
     sectionHead({
       id: 'districts-board-title',
@@ -185,14 +123,24 @@ function districtBoardSection(meta) {
         : '点击任意区域查看收录记录。',
       action: actions,
     }),
-    h('div', { class: 'district-board-grid' },
-      ...board.urban.map((district) => districtTile(district)),
-    ),
-    board.extended.length > 0
+    h('div', { class: 'district-board-grid' }, ...board.urban.map(districtTile)),
+    board.extended.length
       ? h('div', { class: 'district-extended' },
         h('span', { class: 'district-extended-label' }, '周边与合作区'),
         h('div', { class: 'district-extra-grid' },
-          ...board.extended.map((district) => districtExtraCard(district)),
+          ...board.extended.map((d) => h('a', {
+            class: 'district-extra-card',
+            href: `/explore?district=${encodeURIComponent(d.name)}`,
+            dataset: { empty: String(d.count === 0) },
+          },
+          h('span', { class: 'district-extra-main' },
+            h('strong', { class: 'district-extra-name' }, d.name),
+            h('span', { class: 'district-extra-note' }, d.note),
+          ),
+          h('span', { class: 'district-extra-right' },
+            h('span', { class: 'district-extra-count' }, d.count === 0 ? '暂无收录' : `${formatNumber(d.count)} 家`),
+            icon('arrowRight', 14, 'district-extra-arrow'),
+          ))),
         ),
       )
       : null,
@@ -200,8 +148,8 @@ function districtBoardSection(meta) {
 }
 
 function nonDistrictCategorySection(meta) {
-  const categories = (meta.categories ?? []).filter((category) => category.key !== 'food')
-  if (categories.length === 0) return null
+  const categories = (meta.categories ?? []).filter((c) => c.key !== 'food')
+  if (!categories.length) return null
   return h('section', { class: 'home-section home-section--compact', 'aria-labelledby': 'non-district-categories-title' },
     sectionHead({
       id: 'non-district-categories-title',
@@ -210,19 +158,19 @@ function nonDistrictCategorySection(meta) {
     }),
     h('div', { class: 'category-strip' },
       ...categories.map((category) => {
-        const metaInfo = CATEGORY_META[category.key] ?? CATEGORY_META.food
+        const info = CATEGORY_META[category.key] ?? CATEGORY_META.food
         return h('a', {
           class: 'category-strip-card',
           href: `/explore?category=${encodeURIComponent(category.key)}`,
           dataset: { category: category.key },
         },
-        h('span', { class: 'category-icon' }, icon(metaInfo.icon, 24)),
+        h('span', { class: 'category-icon' }, icon(info.icon, 24)),
         h('span', { class: 'category-strip-body' },
           h('span', { class: 'category-strip-head' },
-            h('strong', { class: 'category-strip-name' }, metaInfo.label),
+            h('strong', { class: 'category-strip-name' }, info.label),
             h('span', { class: 'category-count' }, `${formatNumber(category.count)} 家`),
           ),
-          h('span', { class: 'category-desc' }, category.description || metaInfo.description),
+          h('span', { class: 'category-desc' }, category.description || info.description),
         ),
         h('span', { class: 'category-strip-arrow' }, icon('arrowRight', 15)),
         )
@@ -231,36 +179,9 @@ function nonDistrictCategorySection(meta) {
   )
 }
 
-function fillMastheadStats(statsEl, stats, meta) {
-  const board = summarizeDistrictBoard(meta.districts)
-  const values = [
-    { label: '收录店铺', value: stats.totals.places, unit: '家' },
-    { label: '覆盖区域', value: board.coveredUrbanCount, unit: '区' },
-    { label: '群友贡献人', value: stats.totals.contributors, unit: '位' },
-    { label: '避雷提醒', value: stats.totals.warnings, unit: '条' },
-  ]
-  setChildren(statsEl, ...values.map((item) => h('div', { class: 'home-stat' },
-    h('span', { class: 'home-stat-label' }, item.label),
-    h('span', { class: 'home-stat-value' },
-      countRoll(item.value),
-      h('small', {}, item.unit),
-    ),
-  )))
-}
-
 export function render(container, ctx) {
   let loadedMeta = null
-  let pickerModulePromise = null
-  const openPicker = async (trigger) => {
-    try {
-      pickerModulePromise ??= import('../components/randomPicker.js')
-      const module = await pickerModulePromise
-      module.openRandomPicker({ trigger, meta: loadedMeta, signal: ctx.signal })
-    } catch (error) {
-      console.error('[szms] random picker failed:', error)
-    }
-  }
-
+  const openPicker = createPickerLauncher(() => loadedMeta, ctx.signal)
   const pageRoot = h('div', { class: 'page container page--districts' })
   const { masthead, stats: mastheadStats } = mastheadSection(ctx, { onPick: openPicker })
   const content = h('div', { class: 'districts-content' }, districtBoardSkeleton())
@@ -276,10 +197,18 @@ export function render(container, ctx) {
       ])
       if (ctx.signal.aborted) return
       loadedMeta = meta
-      fillMastheadStats(mastheadStats, stats, meta)
-      setChildren(content,
-        ...[districtBoardSection(meta), nonDistrictCategorySection(meta)].filter(Boolean),
-      )
+      const board = summarizeDistrictBoard(meta.districts)
+      const values = [
+        [STAT_LABELS[0], stats.totals.places, '家'],
+        [STAT_LABELS[1], board.coveredUrbanCount, '区'],
+        [STAT_LABELS[2], stats.totals.contributors, '位'],
+        [STAT_LABELS[3], stats.totals.warnings, '条'],
+      ]
+      setChildren(mastheadStats, ...values.map(([label, value, unit]) => h('div', { class: 'home-stat' },
+        h('span', { class: 'home-stat-label' }, label),
+        h('span', { class: 'home-stat-value' }, countRoll(value), h('small', {}, unit)),
+      )))
+      setChildren(content, ...[districtBoardSection(meta), nonDistrictCategorySection(meta)].filter(Boolean))
       ctx.setTitle('区域分布 · 深圳焚诀')
       ctx.markReady?.()
     } catch (error) {

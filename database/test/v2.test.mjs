@@ -11,7 +11,7 @@ import { migrateVotes } from '../scripts/migrate-votes.mjs'
 
 const fixturePath = fileURLToPath(new URL('./fixtures/minimal-sheet.json', import.meta.url))
 const liveSourcePath = fileURLToPath(new URL('../source/sheet-data.json', import.meta.url))
-const schemaV2Path = fileURLToPath(new URL('../schema-v2.sql', import.meta.url))
+const schemaV2Path = fileURLToPath(new URL('../d1/0001_init.sql', import.meta.url))
 const hasLiveSnapshot = existsSync(liveSourcePath)
 
 function withDb(sourcePath, run) {
@@ -48,6 +48,7 @@ test('fixture: builds canonical shops, BRAND_ALIASES merged stubs, blacklist-onl
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reports WHERE target_kind = 'shop' AND shop_id IS NULL").get().n, 0)
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reports WHERE target_kind <> 'shop' AND shop_id IS NOT NULL").get().n, 0)
     assert.equal(db.prepare("SELECT value FROM app_meta WHERE key = 'schema_version'").get().value, '2')
+    assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
 
     // Upstream BRAND_ALIASES: 1点点 -> 一点点 merged stub, recommendations moved to 一点点.
     const brand = db.prepare(`

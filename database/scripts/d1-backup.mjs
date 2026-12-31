@@ -25,10 +25,7 @@ import {
 } from '../lib/backup-format.mjs'
 import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
 import { assertD1StatementSafe, quotedIdent, sqlLiteral } from '../lib/sql-format.mjs'
-
-const HERE = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
-const DEFAULT_SCHEMA = resolve(HERE, '../schema-v2.sql')
+import { DEFAULT_D1_SCHEMA, DEFAULT_DB } from './_sqlite.mjs'
 
 /**
  * Export all 25 v2 tables from a local SQLite database into the shared R2
@@ -139,7 +136,7 @@ export async function backupPayloadToD1Sql(payload) {
 export async function restoreBackupToSqlite(payload, dbPath, options = {}) {
   const { statements, counts, tablesSha256 } = await backupPayloadToD1Sql(payload)
   const resolvedDb = resolve(dbPath)
-  const schemaPath = resolve(options.schemaPath ?? DEFAULT_SCHEMA)
+  const schemaPath = resolve(options.schemaPath ?? DEFAULT_D1_SCHEMA)
   mkdirSync(dirname(resolvedDb), { recursive: true })
 
   const stagingDir = mkdtempSync(join(dirname(resolvedDb), '.szms-restore-'))
@@ -148,8 +145,9 @@ export async function restoreBackupToSqlite(payload, dbPath, options = {}) {
   let inTransaction = false
   try {
     db = new DatabaseSync(shadowPath)
-    db.exec(readFileSync(schemaPath, 'utf8'))
+    db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA foreign_keys = ON')
+    db.exec(readFileSync(schemaPath, 'utf8'))
     db.exec('BEGIN IMMEDIATE')
     inTransaction = true
     for (const stmt of statements) {

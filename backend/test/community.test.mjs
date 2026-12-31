@@ -68,9 +68,9 @@ before(async () => {
 
   const store = createCommunityStore(dbPath)
   try {
-    const admin = store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '测试管理员' })
-    const reviewer = store.createUserWithCode({ displayName: '审核员', role: 'reviewer', label: '测试审核员' })
-    const member = store.createUserWithCode({ displayName: '投稿人', role: 'member', label: '测试成员' })
+    const admin = await store.createUserWithCode({ displayName: '管理员', role: 'admin', label: '测试管理员' })
+    const reviewer = await store.createUserWithCode({ displayName: '审核员', role: 'reviewer', label: '测试审核员' })
+    const member = await store.createUserWithCode({ displayName: '投稿人', role: 'member', label: '测试成员' })
     adminCode = admin.inviteCode
     reviewerCode = reviewer.inviteCode
     memberCode = member.inviteCode
@@ -710,3 +710,110 @@ test('admins can change user roles and the last admin is protected', async () =>
   })
   assert.equal(lastAdmin.response.status, 409)
 })
+
+test('Node catalog cache invalidates immediately on vote/checkin/review/submission/external DB write and never leaks personal state across users', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+
+  // Create a second independent member so we can verify zero cross-user privacy leakage.
+  const userBCreated = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: '隐私隔离测试B', role: 'member' },
+  })
+  assert.equal(userBCreated.response.status, 201)
+  const loginB = await call('/api/auth/login', { method: 'POST', body: { code: userBCreated.body.inviteCode } })
+  const cookieB = cookieNamed(loginB.response, 'szms_session')
+
+  const list = await call('/api/items?pageSize=5')
+  const shop = list.body.items[0]
+  const recId = shop.recommendations[0].id
+  const detailPath = `/api/items/${encodeURIComponent(shop.id)}`
+
+  // Capture initial anonymous ETags and verify 304.
+  const anonBefore = await fetch(`${baseUrl}${detailPath}`)
+  const etagBefore = anonBefore.headers.get('etag')
+  assert.ok(etagBefore)
+  assert.equal((await fetch(`${baseUrl}${detailPath}`, { headers: { 'If-None-Match': etagBefore } })).status, 304)
+
+  const statsBefore = await fetch(`${baseUrl}/api/stats`)
+  const statsEtagBefore = statsBefore.headers.get('etag')
+  const statsBodyBefore = await statsBefore.json()
+
+  // 1) User A votes 1 -> anonymous ETag must immediately change (NOT 304), counts update, and User B/anon see myVote=0.
+  const voteRes = await call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
+    method: 'POST',
+    cookie: memberCookie,
+    body: { value: 1 },
+  })
+  assert.equal(voteRes.response.status, 200)
+
+  const anonAfterVote = await fetch(`${baseUrl}${detailPath}`, { headers: { 'If-None-Match': etagBefore } })
+  assert.equal(anonAfterVote.status, 200, 'stale ETag must NOT return 304 after vote')
+  assert.notEqual(anonAfterVote.headers.get('etag'), etagBefore)
+  const anonAfterVoteBody = await anonAfterVote.json()
+  assert.equal(anonAfterVoteBody.recommendations.find((r) => r.id === recId).myVote, 0)
+  assert.equal(anonAfterVoteBody.recommendations.find((r) => r.id === recId).siteLikes, 1)
+
+  const statsAfterVote = await fetch(`${baseUrl}/api/stats`, { headers: { 'If-None-Match': statsEtagBefore } })
+  assert.equal(statsAfterVote.status, 200)
+  assert.equal((await statsAfterVote.json()).totals.siteLikes, statsBodyBefore.totals.siteLikes + 1)
+
+  // Personal views return private, no-store and isolated per-user state.
+  const userADetail = await call(detailPath, { cookie: memberCookie })
+  assert.equal(userADetail.response.headers.get('cache-control'), 'private, no-store')
+  assert.equal(userADetail.body.recommendations.find((r) => r.id === recId).myVote, 1)
+
+  const userBDetail = await call(detailPath, { cookie: cookieB })
+  assert.equal(userBDetail.response.headers.get('cache-control'), 'private, no-store')
+  assert.equal(userBDetail.body.recommendations.find((r) => r.id === recId).myVote, 0)
+
+  // 2) User A saves a review -> public reviews immediately update; myReview is visible ONLY to User A.
+  const reviewRes = await call(`/api/shops/${encodeURIComponent(shop.id)}/review`, {
+    method: 'POST',
+    cookie: memberCookie,
+    body: { content: '实时失效验证评价' },
+  })
+  assert.equal(reviewRes.response.status, 200)
+
+  const anonWithReview = await call(detailPath)
+  assert.equal(anonWithReview.body.myReview, null)
+  assert.ok(anonWithReview.body.reviews.some((r) => r.content === '实时失效验证评价'))
+
+  const userAWithReview = await call(detailPath, { cookie: memberCookie })
+  assert.equal(userAWithReview.body.myReview?.content, '实时失效验证评价')
+  const userBWithReview = await call(detailPath, { cookie: cookieB })
+  assert.equal(userBWithReview.body.myReview, null)
+
+  // Clean up vote & review and verify immediate invalidation back.
+  await call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
+    method: 'POST',
+    cookie: memberCookie,
+    body: { value: 1 },
+  })
+  await call(`/api/shops/${encodeURIComponent(shop.id)}/review/withdraw`, {
+    method: 'POST',
+    cookie: memberCookie,
+    body: {},
+  })
+  const anonAfterWithdraw = await call(detailPath)
+  assert.equal(anonAfterWithdraw.body.reviews.some((r) => r.content === '实时失效验证评价'), false)
+
+  // 3) External out-of-process DB write (simulating `pnpm sync:db`) invalidates via PRAGMA data_version immediately.
+  const tipsBefore = await fetch(`${baseUrl}/api/tips`)
+  const tipsEtagBefore = tipsBefore.headers.get('etag')
+  const externalDb = new DatabaseSync(dbPath)
+  try {
+    externalDb.prepare(`
+      INSERT INTO tips(id, source_row, method, name, icon, example, description, raw)
+      VALUES ('tip-external-sync-test', 999, '测试', '外部同步即时生效测试', '', '', '外部写入校验', 'null')
+    `).run()
+  } finally {
+    externalDb.close()
+  }
+  const tipsAfter = await fetch(`${baseUrl}/api/tips`, { headers: { 'If-None-Match': tipsEtagBefore } })
+  assert.equal(tipsAfter.status, 200, 'external SQLite write must immediately invalidate ETag/cache')
+  assert.notEqual(tipsAfter.headers.get('etag'), tipsEtagBefore)
+  const tipsAfterBody = await tipsAfter.json()
+  assert.ok(tipsAfterBody.tips.some((t) => t.id === 'tip-external-sync-test'))
+})
+

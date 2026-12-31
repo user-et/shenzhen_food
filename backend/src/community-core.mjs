@@ -6,6 +6,7 @@
  * statements (zero BEGIN IMMEDIATE / COMMIT / ROLLBACK / PRAGMA).
  */
 import { newId, newInviteCode, newSessionToken, sha256Hex } from './crypto.mjs'
+import { BUMP_CATALOG_VERSION_STMT } from './catalog-cache.mjs'
 import {
   LIST_USERS_SQL,
   ROLES,
@@ -39,13 +40,123 @@ import {
   validateUserCreateInput,
 } from './community-shared.mjs'
 
+const runStmt = (sql, params = []) => ({ sql, params, mode: 'run' })
+const allStmt = (sql, params = []) => ({ sql, params, mode: 'all' })
+
+const INSERT_USER_SQL = `
+  INSERT INTO users(id, display_name, role, status, created_at, updated_at)
+  VALUES (?, ?, ?, 'active', ?, ?)
+`
+const INSERT_INVITE_SQL = `
+  INSERT INTO invite_codes(id, user_id, code_hash, label, expires_at, created_by_user_id, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`
+const INSERT_SESSION_SQL = `
+  INSERT INTO sessions(id, token_hash, user_id, created_at, expires_at)
+  VALUES (?, ?, ?, ?, ?)
+`
+const INSERT_MOD_LOG_SQL = `
+  INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
+  VALUES (?, ?, ?, ?, ?)
+`
+const SELECT_USER_SQL = 'SELECT id, display_name, role, status FROM users WHERE id = ?'
+const INSERT_WECHAT_IDENTITY_SQL = `
+  INSERT INTO auth_identities(
+    id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
+    created_at, updated_at, last_login_at
+  ) VALUES (?, ?, 'wechat', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+const UPDATE_WECHAT_IDENTITY_SQL = `
+  UPDATE auth_identities SET
+    unionid = COALESCE(?, unionid),
+    nickname = COALESCE(?, nickname),
+    avatar_url = COALESCE(?, avatar_url),
+    last_login_at = ?,
+    updated_at = ?
+  WHERE id = ?
+`
+const INSERT_APPROVED_REC_SQL = `
+  INSERT INTO recommendations(
+    id, shop_id, origin, user_id, recommender_name, source_tab, source_row,
+    item, address, dishes, price, notes, good_notes, bad_notes, extra_notes,
+    source_feedback_count, sort_order, raw, status, created_at, updated_at, published_at
+  )
+  SELECT ?, ?, 'user', ?, ?, NULL, NULL,
+         ?, ?, ?, ?, ?, ?, ?, ?,
+         ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM recommendations),
+         'null', 'published', ?, ?, ?
+  WHERE EXISTS (
+    SELECT 1 FROM submissions
+    WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?
+  )
+`
+const VOTE_COUNT_SQL = (table) => `
+  SELECT
+    COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
+    COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
+  FROM ${table}
+  WHERE recommendation_id = ?
+`
+
+function sessionExpiryIso() {
+  return new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString()
+}
+
+function parseWechatIdentityInput({ channel, appId, openid, unionid, nickname, avatarUrl }) {
+  if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
+  const cleanAppId = cleanText(appId, 120)
+  const cleanOpenid = cleanText(openid, 120)
+  if (!cleanAppId || !cleanOpenid) throwFail(400, 'invalid_identity', '微信身份信息不完整')
+  return {
+    channel,
+    appId: cleanAppId,
+    openid: cleanOpenid,
+    unionid: cleanText(unionid, 120),
+    nickname: cleanText(nickname, 80),
+    avatarUrl: cleanText(avatarUrl, 500),
+  }
+}
+
+function wechatInsertStmt(userId, identity, now) {
+  return runStmt(INSERT_WECHAT_IDENTITY_SQL, [
+    newId('wechat'), userId, identity.channel, identity.appId, identity.openid,
+    identity.unionid, identity.nickname, identity.avatarUrl, now, now, now,
+  ])
+}
+
+function wechatUpdateStmt(identityId, identity, now) {
+  return runStmt(UPDATE_WECHAT_IDENTITY_SQL, [
+    identity.unionid, identity.nickname, identity.avatarUrl, now, now, identityId,
+  ])
+}
+
+function approvedRecInsertStmt({ recommendationId, shopId, shopAddress, submitter, rec, now, submissionId }) {
+  return runStmt(INSERT_APPROVED_REC_SQL, [
+    recommendationId, shopId, submitter.id, submitter.display_name,
+    rec.item, shopAddress || null, rec.dishes, rec.price,
+    JSON.stringify(rec.notes), JSON.stringify(rec.goodNotes),
+    JSON.stringify(rec.badNotes), JSON.stringify(rec.extraNotes),
+    feedbackCountForRecommendation(rec), now, now, now,
+    submissionId, recommendationId,
+  ])
+}
+
+function approvedModLogStmt({ reviewerId, kind, targetId, submissionId, result, resultCol }) {
+  return runStmt(`
+    INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, submission_id, detail)
+    SELECT ?, 'approve_submission', ?, ?, ?, ?
+    WHERE EXISTS (
+      SELECT 1 FROM submissions
+      WHERE id = ? AND status = 'approved' AND ${resultCol} = ?
+    )
+  `, [reviewerId, kind, targetId, submissionId, JSON.stringify(result), submissionId, targetId])
+}
+
 /**
  * @param {ReturnType<import('./db-adapter.mjs').createD1Adapter>} adapter
  */
 export function createAsyncCommunityStore(adapter) {
-  async function userRow(id) {
-    return adapter.first('SELECT id, display_name, role, status FROM users WHERE id = ?', [id])
-  }
+  const userRow = (id) => adapter.first(SELECT_USER_SQL, [id])
 
   async function requireActiveUser(userId) {
     const row = await userRow(userId)
@@ -60,20 +171,8 @@ export function createAsyncCommunityStore(adapter) {
 
   async function buildSessionUser(row) {
     const [channelsBatch, codesBatch] = await adapter.batch([
-      {
-        sql: `
-          SELECT channel FROM auth_identities
-          WHERE user_id = ? AND provider = 'wechat'
-          ORDER BY channel
-        `,
-        params: [row.id],
-        mode: 'all',
-      },
-      {
-        sql: 'SELECT expires_at FROM invite_codes WHERE user_id = ? AND revoked_at IS NULL',
-        params: [row.id],
-        mode: 'all',
-      },
+      allStmt("SELECT channel FROM auth_identities WHERE user_id = ? AND provider = 'wechat' ORDER BY channel", [row.id]),
+      allStmt('SELECT expires_at FROM invite_codes WHERE user_id = ? AND revoked_at IS NULL', [row.id]),
     ])
     const nowMs = Date.now()
     return {
@@ -83,38 +182,28 @@ export function createAsyncCommunityStore(adapter) {
     }
   }
 
+  async function findActiveInvite(column, value, { requireActiveUserStatus = false } = {}) {
+    const row = await adapter.first(`
+      SELECT ic.id AS invite_id, ic.expires_at AS invite_expires_at, ic.revoked_at AS invite_revoked_at,
+             ic.user_id, u.display_name, u.role, u.status
+      FROM invite_codes ic
+      JOIN users u ON u.id = ic.user_id
+      WHERE ic.${column} = ? AND ic.revoked_at IS NULL
+      LIMIT 1
+    `, [value])
+    if (!row || !isNotExpired(row.invite_expires_at)) return null
+    if (requireActiveUserStatus && row.status !== 'active') return null
+    return row
+  }
+
   async function activeInviteByCode(codeInput) {
     if (typeof codeInput !== 'string') return null
     const code = codeInput.trim()
     if (!code) return null
-    const codeHash = await sha256Hex(code)
-    const row = await adapter.first(`
-      SELECT ic.id AS invite_id, ic.expires_at AS invite_expires_at, ic.revoked_at AS invite_revoked_at,
-             ic.user_id, u.display_name, u.role, u.status
-      FROM invite_codes ic
-      JOIN users u ON u.id = ic.user_id
-      WHERE ic.code_hash = ? AND ic.revoked_at IS NULL
-      LIMIT 1
-    `, [codeHash])
-    if (!row) return null
-    if (!isNotExpired(row.invite_expires_at)) return null
-    if (row.status !== 'active') return null
-    return row
+    return findActiveInvite('code_hash', await sha256Hex(code), { requireActiveUserStatus: true })
   }
 
-  async function activeInviteById(inviteId) {
-    const row = await adapter.first(`
-      SELECT ic.id AS invite_id, ic.expires_at AS invite_expires_at, ic.revoked_at AS invite_revoked_at,
-             ic.user_id, u.display_name, u.role, u.status
-      FROM invite_codes ic
-      JOIN users u ON u.id = ic.user_id
-      WHERE ic.id = ? AND ic.revoked_at IS NULL
-      LIMIT 1
-    `, [inviteId])
-    if (!row) return null
-    if (!isNotExpired(row.invite_expires_at)) return null
-    return row
-  }
+  const activeInviteById = (inviteId) => findActiveInvite('id', inviteId)
 
   async function createUserWithCode({
     displayName,
@@ -123,13 +212,7 @@ export function createAsyncCommunityStore(adapter) {
     expiresAt = null,
     createdByUserId = null,
   }) {
-    const { name, role: validRole, labelText, expiry } = validateUserCreateInput({
-      displayName,
-      role,
-      label,
-      expiresAt,
-    })
-
+    const { name, role: validRole, labelText, expiry } = validateUserCreateInput({ displayName, role, label, expiresAt })
     const userId = newId('user')
     const inviteId = newId('invite')
     const code = newInviteCode()
@@ -137,44 +220,19 @@ export function createAsyncCommunityStore(adapter) {
     const createdAt = nowIso()
 
     const statements = [
-      {
-        sql: `
-          INSERT INTO users(id, display_name, role, status, created_at, updated_at)
-          VALUES (?, ?, ?, 'active', ?, ?)
-        `,
-        params: [userId, name, validRole, createdAt, createdAt],
-        mode: 'run',
-      },
-      {
-        sql: `
-          INSERT INTO invite_codes(
-            id, user_id, code_hash, label, expires_at, created_by_user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `,
-        params: [inviteId, userId, codeHash, labelText, expiry, createdByUserId, createdAt],
-        mode: 'run',
-      },
+      runStmt(INSERT_USER_SQL, [userId, name, validRole, createdAt, createdAt]),
+      runStmt(INSERT_INVITE_SQL, [inviteId, userId, codeHash, labelText, expiry, createdByUserId, createdAt]),
     ]
     if (createdByUserId) {
-      statements.push({
-        sql: `
-          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
-          VALUES (?, 'create_user', 'user', ?, ?)
-        `,
-        params: [createdByUserId, userId, JSON.stringify({ role: validRole, label: labelText })],
-        mode: 'run',
-      })
+      statements.push(runStmt(INSERT_MOD_LOG_SQL, [
+        createdByUserId, 'create_user', 'user', userId, JSON.stringify({ role: validRole, label: labelText }),
+      ]))
     }
-    statements.push({
-      sql: 'SELECT id, display_name, role, status FROM users WHERE id = ?',
-      params: [userId],
-      mode: 'all',
-    })
+    statements.push(allStmt(SELECT_USER_SQL, [userId]))
 
     const results = await adapter.batch(statements)
-    const createdUserRow = results[results.length - 1].results[0]
     return {
-      user: publicUser(createdUserRow),
+      user: publicUser(results[results.length - 1].results[0]),
       inviteCode: code,
       invite: { id: inviteId, label: labelText, expiresAt: expiry, createdAt },
     }
@@ -186,24 +244,12 @@ export function createAsyncCommunityStore(adapter) {
 
     const token = newSessionToken()
     const tokenHash = await sha256Hex(token)
-    const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString()
-    const sessionId = newId('session')
+    const expiresAt = sessionExpiryIso()
     const now = nowIso()
 
     await adapter.batch([
-      {
-        sql: 'UPDATE invite_codes SET last_used_at = ? WHERE id = ?',
-        params: [now, invite.invite_id],
-        mode: 'run',
-      },
-      {
-        sql: `
-          INSERT INTO sessions(id, token_hash, user_id, created_at, expires_at)
-          VALUES (?, ?, ?, ?, ?)
-        `,
-        params: [sessionId, tokenHash, invite.user_id, now, expiresAt],
-        mode: 'run',
-      },
+      runStmt('UPDATE invite_codes SET last_used_at = ? WHERE id = ?', [now, invite.invite_id]),
+      runStmt(INSERT_SESSION_SQL, [newId('session'), tokenHash, invite.user_id, now, expiresAt]),
     ])
 
     const user = await buildSessionUser({
@@ -226,8 +272,7 @@ export function createAsyncCommunityStore(adapter) {
       WHERE s.token_hash = ?
       LIMIT 1
     `, [await sha256Hex(token)])
-    if (!row || row.revoked_at || row.status !== 'active') return null
-    if (!isSessionActive(row.expires_at)) return null
+    if (!row || row.revoked_at || row.status !== 'active' || !isSessionActive(row.expires_at)) return null
     return buildSessionUser(row)
   }
 
@@ -243,8 +288,7 @@ export function createAsyncCommunityStore(adapter) {
 
   async function listUsers() {
     const nowMs = Date.now()
-    const rows = await adapter.all(LIST_USERS_SQL)
-    return rows.map((row) => userWithInviteFromJoinedRow(row, nowMs))
+    return (await adapter.all(LIST_USERS_SQL)).map((row) => userWithInviteFromJoinedRow(row, nowMs))
   }
 
   async function rotateLoginCodeForUser({
@@ -264,41 +308,19 @@ export function createAsyncCommunityStore(adapter) {
     const cleanLabel = cleanText(label, 200) || '备用登录码'
 
     const statements = [
-      {
-        sql: 'UPDATE invite_codes SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
-        params: [now, userId],
-        mode: 'run',
-      },
-      {
-        sql: `
-          INSERT INTO invite_codes(
-            id, user_id, code_hash, label, expires_at, created_by_user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `,
-        params: [inviteId, userId, codeHash, cleanLabel, expiry, generatedByUserId, now],
-        mode: 'run',
-      },
+      runStmt('UPDATE invite_codes SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [now, userId]),
+      runStmt(INSERT_INVITE_SQL, [inviteId, userId, codeHash, cleanLabel, expiry, generatedByUserId, now]),
     ]
     if (generatedByUserId) {
-      statements.push({
-        sql: `
-          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
-          VALUES (?, 'rotate_login_code', 'user', ?, ?)
-        `,
-        params: [generatedByUserId, userId, JSON.stringify({ label: cleanLabel })],
-        mode: 'run',
-      })
+      statements.push(runStmt(INSERT_MOD_LOG_SQL, [
+        generatedByUserId, 'rotate_login_code', 'user', userId, JSON.stringify({ label: cleanLabel }),
+      ]))
     }
-    statements.push({
-      sql: 'SELECT id, display_name, role, status FROM users WHERE id = ?',
-      params: [userId],
-      mode: 'all',
-    })
+    statements.push(allStmt(SELECT_USER_SQL, [userId]))
 
     const results = await adapter.batch(statements)
-    const updatedUser = results[results.length - 1].results[0]
     return {
-      user: publicUser(updatedUser),
+      user: publicUser(results[results.length - 1].results[0]),
       inviteCode: code,
       invite: { id: inviteId, label: cleanLabel, expiresAt: expiry, createdAt: now },
     }
@@ -314,44 +336,29 @@ export function createAsyncCommunityStore(adapter) {
 
     const now = nowIso()
     const [updateRes, , readRes] = await adapter.batch([
-      {
-        sql: `
-          UPDATE users
-          SET role = ?, updated_at = ?
-          WHERE id = ?
-            AND (
-              role <> 'admin'
-              OR ? = 'admin'
-              OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active') > 1
-            )
-        `,
-        params: [role, now, userId, role],
-        mode: 'run',
-      },
-      {
-        sql: `
-          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
-          SELECT ?, 'change_user_role', 'user', ?, ?
-          WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = ? AND updated_at = ?)
-        `,
-        params: [actorUserId, userId, JSON.stringify({ from: target.role, to: role }), userId, role, now],
-        mode: 'run',
-      },
-      {
-        sql: 'SELECT id, display_name, role, status FROM users WHERE id = ?',
-        params: [userId],
-        mode: 'all',
-      },
+      runStmt(`
+        UPDATE users
+        SET role = ?, updated_at = ?
+        WHERE id = ?
+          AND (
+            role <> 'admin'
+            OR ? = 'admin'
+            OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active') > 1
+          )
+      `, [role, now, userId, role]),
+      runStmt(`
+        INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
+        SELECT ?, 'change_user_role', 'user', ?, ?
+        WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = ? AND updated_at = ?)
+      `, [actorUserId, userId, JSON.stringify({ from: target.role, to: role }), userId, role, now]),
+      allStmt(SELECT_USER_SQL, [userId]),
     ])
 
-    if (updateRes.changes === 0) {
-      throwFail(409, 'last_admin', '至少保留一名管理员')
-    }
+    if (updateRes.changes === 0) throwFail(409, 'last_admin', '至少保留一名管理员')
     return publicUser(readRes.results[0])
   }
 
-  async function validateRecommendationSubmission(payload) {
-    const shopId = requiredText(payload?.shopId, '请选择要补充推荐的店铺', 120)
+  async function loadActiveShopForRecommendation(shopId) {
     const shop = await adapter.first(`
       SELECT s.id, s.name, s.category, s.address, s.normalized_name,
              (SELECT COUNT(*) FROM recommendations r
@@ -363,6 +370,12 @@ export function createAsyncCommunityStore(adapter) {
     if (shop.recommendation_count <= 0) {
       throwFail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充，请从黑榜处理')
     }
+    return shop
+  }
+
+  async function validateRecommendationSubmission(payload) {
+    const shopId = requiredText(payload?.shopId, '请选择要补充推荐的店铺', 120)
+    const shop = await loadActiveShopForRecommendation(shopId)
     const rec = validateRecommendationPayload(payload, shop.category)
     return { shopId: shop.id, shopName: shop.name, ...rec }
   }
@@ -379,34 +392,13 @@ export function createAsyncCommunityStore(adapter) {
 
     if (targetKind === 'shop') {
       const shopId = requiredText(payload?.shopId, '请选择被避雷的店铺', 120)
-      const shop = await adapter.first(`
-        SELECT id, name, normalized_name, address FROM shops
-        WHERE id = ? AND status = 'active'
-      `, [shopId])
+      const shop = await adapter.first("SELECT id, name, normalized_name, address FROM shops WHERE id = ? AND status = 'active'", [shopId])
       if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
-      return {
-        targetKind,
-        shopId: shop.id,
-        targetLabel: shop.name,
-        address: shop.address || null,
-        avoidDishes,
-        feedback,
-        extra,
-        image,
-      }
+      return { targetKind, shopId: shop.id, targetLabel: shop.name, address: shop.address || null, avoidDishes, feedback, extra, image }
     }
 
     const targetLabel = requiredText(payload?.targetLabel, '请填写品牌或范围名称', 200)
-    return {
-      targetKind,
-      shopId: null,
-      targetLabel,
-      address: cleanText(payload?.address, 300),
-      avoidDishes,
-      feedback,
-      extra,
-      image,
-    }
+    return { targetKind, shopId: null, targetLabel, address: cleanText(payload?.address, 300), avoidDishes, feedback, extra, image }
   }
 
   async function getSubmissionForUser(id, viewerId) {
@@ -428,8 +420,7 @@ export function createAsyncCommunityStore(adapter) {
     let normalized
     let targetShopId = null
     if (kind === 'new_shop') {
-      const validDistricts = await loadDistrictSet()
-      normalized = validateNewShopPayload(payload, validDistricts)
+      normalized = validateNewShopPayload(payload, await loadDistrictSet())
     } else if (kind === 'recommendation') {
       normalized = await validateRecommendationSubmission(payload)
       targetShopId = normalized.shopId
@@ -440,9 +431,8 @@ export function createAsyncCommunityStore(adapter) {
 
     const id = newId('submission')
     await adapter.run(`
-      INSERT INTO submissions(
-        id, kind, submitter_user_id, target_shop_id, payload, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+      INSERT INTO submissions(id, kind, submitter_user_id, target_shop_id, payload, status, created_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', ?)
     `, [id, kind, submitterUserId, targetShopId, JSON.stringify(normalized), nowIso()])
 
     return getSubmissionForUser(id, submitterUserId)
@@ -450,9 +440,7 @@ export function createAsyncCommunityStore(adapter) {
 
   async function listSubmissions({ viewerId, status }) {
     const viewer = await requireActiveUser(viewerId)
-    if (viewer.role !== 'member' && viewer.role !== 'reviewer' && viewer.role !== 'admin') {
-      throwFail(403, 'forbidden', '没有权限')
-    }
+    if (!ROLES.has(viewer.role)) throwFail(403, 'forbidden', '没有权限')
     const conditions = []
     const values = []
     if (viewer.role === 'member') {
@@ -473,6 +461,13 @@ export function createAsyncCommunityStore(adapter) {
       LIMIT 200
     `, values)
     return rows.map(submissionFromRow)
+  }
+
+  function assertPendingSubmissionClaim(claimRes, latestRow, onStillPending) {
+    if (claimRes.changes > 0) return
+    if (!latestRow) throwFail(404, 'submission_not_found', '找不到这条投稿')
+    if (latestRow.status !== 'pending') throwFail(409, 'already_reviewed', '这条投稿已经审核过')
+    onStillPending()
   }
 
   /**
@@ -498,46 +493,26 @@ export function createAsyncCommunityStore(adapter) {
 
     if (decision === 'reject') {
       const [updateRes, , readRes] = await adapter.batch([
-        {
-          sql: `
-            UPDATE submissions
-            SET status = 'rejected', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?
-            WHERE id = ? AND status = 'pending'
-          `,
-          params: [reviewer.id, now, noteText, row.id],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO moderation_log(
-              actor_user_id, action, target_type, target_id, submission_id, detail
+        runStmt(`
+          UPDATE submissions
+          SET status = 'rejected', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?
+          WHERE id = ? AND status = 'pending'
+        `, [reviewer.id, now, noteText, row.id]),
+        runStmt(`
+          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, submission_id, detail)
+          SELECT ?, 'reject_submission', ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM submissions
+            WHERE id = ? AND status = 'rejected' AND reviewer_user_id = ? AND reviewed_at = ?
+          )
+            AND NOT EXISTS (
+              SELECT 1 FROM moderation_log
+              WHERE submission_id = ? AND action IN ('approve_submission', 'reject_submission')
             )
-            SELECT ?, 'reject_submission', ?, ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'rejected' AND reviewer_user_id = ? AND reviewed_at = ?
-            )
-              AND NOT EXISTS (
-                SELECT 1 FROM moderation_log
-                WHERE submission_id = ? AND action IN ('approve_submission', 'reject_submission')
-              )
-          `,
-          params: [
-            reviewer.id, row.kind, row.id, row.id, JSON.stringify({ note: noteText }),
-            row.id, reviewer.id, now, row.id,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: submissionQuery('WHERE s.id = ?'),
-          params: [row.id],
-          mode: 'all',
-        },
+        `, [reviewer.id, row.kind, row.id, row.id, JSON.stringify({ note: noteText }), row.id, reviewer.id, now, row.id]),
+        allStmt(submissionQuery('WHERE s.id = ?'), [row.id]),
       ])
-
-      if (updateRes.changes === 0) {
-        throwFail(409, 'already_reviewed', '这条投稿已经审核过')
-      }
+      if (updateRes.changes === 0) throwFail(409, 'already_reviewed', '这条投稿已经审核过')
       return {
         submission: submissionFromRow(readRes.results[0]),
         result: { shopId: null, recommendationId: null, reportId: null },
@@ -549,9 +524,7 @@ export function createAsyncCommunityStore(adapter) {
     const payload = parsePayload(row)
 
     if (row.kind === 'new_shop') {
-      const validDistricts = await loadDistrictSet()
-      const validated = validateNewShopPayload(payload, validDistricts)
-      const { shop, recommendation: rec } = validated
+      const { shop, recommendation: rec } = validateNewShopPayload(payload, await loadDistrictSet())
       const normName = matchKey(shop.name)
       const districtKey = shop.district || ''
       const addressKey = shop.address || ''
@@ -562,229 +535,91 @@ export function createAsyncCommunityStore(adapter) {
           AND COALESCE(district, '') = ? AND COALESCE(address, '') = ?
         LIMIT 1
       `, [normName, shop.category, districtKey, addressKey])
-      if (duplicate) {
-        throwFail(409, 'duplicate_shop', '已有同名同地址的店铺，请改为补充推荐')
-      }
+      if (duplicate) throwFail(409, 'duplicate_shop', '已有同名同地址的店铺，请改为补充推荐')
 
       const shopId = newId('shop')
       const recommendationId = newId('rec')
       const result = { shopId, recommendationId, reportId: null }
       const searchText = searchTextForNewShop(shop, rec, { recommenderName: submitter.display_name })
-      const feedbackCount = feedbackCountForRecommendation(rec)
 
       const [claimRes, , , , readRes] = await adapter.batch([
-        {
-          sql: `
-            UPDATE submissions
-            SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
-                result_shop_id = ?, result_recommendation_id = ?, result_report_id = NULL
-            WHERE id = ? AND status = 'pending'
-              AND NOT EXISTS (
-                SELECT 1 FROM shops
-                WHERE status = 'active' AND normalized_name = ? AND category = ?
-                  AND COALESCE(district, '') = ? AND COALESCE(address, '') = ?
-              )
-          `,
-          params: [
-            reviewer.id, now, noteText, shopId, recommendationId,
-            row.id, normName, shop.category, districtKey, addressKey,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO shops(
-              id, name, normalized_name, district, address, category, scope, brand,
-              search_text, sort_order, status, origin, created_by_user_id, created_at, updated_at
+        runStmt(`
+          UPDATE submissions
+          SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
+              result_shop_id = ?, result_recommendation_id = ?, result_report_id = NULL
+          WHERE id = ? AND status = 'pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM shops
+              WHERE status = 'active' AND normalized_name = ? AND category = ?
+                AND COALESCE(district, '') = ? AND COALESCE(address, '') = ?
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM shops),
-                   'active', 'user', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_shop_id = ?
-            )
-          `,
-          params: [
-            shopId, shop.name, normName, shop.district || null,
-            shop.address || null, shop.category, shop.scope,
-            shop.brand || null, searchText,
-            submitter.id, now, now,
-            row.id, shopId,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO recommendations(
-              id, shop_id, origin, user_id, recommender_name, source_tab, source_row,
-              item, address, dishes, price, notes, good_notes, bad_notes, extra_notes,
-              source_feedback_count, sort_order, raw, status, created_at, updated_at, published_at
-            )
-            SELECT ?, ?, 'user', ?, ?, NULL, NULL,
-                   ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM recommendations),
-                   'null', 'published', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?
-            )
-          `,
-          params: [
-            recommendationId, shopId, submitter.id, submitter.display_name,
-            rec.item, shop.address || null, rec.dishes, rec.price,
-            JSON.stringify(rec.notes), JSON.stringify(rec.goodNotes),
-            JSON.stringify(rec.badNotes), JSON.stringify(rec.extraNotes),
-            feedbackCount, now, now, now,
-            row.id, recommendationId,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO moderation_log(
-              actor_user_id, action, target_type, target_id, submission_id, detail
-            )
-            SELECT ?, 'approve_submission', 'new_shop', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_shop_id = ?
-            )
-          `,
-          params: [reviewer.id, shopId, row.id, JSON.stringify(result), row.id, shopId],
-          mode: 'run',
-        },
-        {
-          sql: submissionQuery('WHERE s.id = ?'),
-          params: [row.id],
-          mode: 'all',
-        },
+        `, [reviewer.id, now, noteText, shopId, recommendationId, row.id, normName, shop.category, districtKey, addressKey]),
+        runStmt(`
+          INSERT INTO shops(
+            id, name, normalized_name, district, address, category, scope, brand,
+            search_text, sort_order, status, origin, created_by_user_id, created_at, updated_at
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM shops),
+                 'active', 'user', ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM submissions WHERE id = ? AND status = 'approved' AND result_shop_id = ?)
+        `, [
+          shopId, shop.name, normName, shop.district || null, shop.address || null,
+          shop.category, shop.scope, shop.brand || null, searchText, submitter.id, now, now, row.id, shopId,
+        ]),
+        approvedRecInsertStmt({ recommendationId, shopId, shopAddress: shop.address, submitter, rec, now, submissionId: row.id }),
+        approvedModLogStmt({ reviewerId: reviewer.id, kind: 'new_shop', targetId: shopId, submissionId: row.id, result, resultCol: 'result_shop_id' }),
+        allStmt(submissionQuery('WHERE s.id = ?'), [row.id]),
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
-      if (claimRes.changes === 0) {
-        const latest = readRes.results[0]
-        if (!latest) throwFail(404, 'submission_not_found', '找不到这条投稿')
-        if (latest.status !== 'pending') throwFail(409, 'already_reviewed', '这条投稿已经审核过')
+      assertPendingSubmissionClaim(claimRes, readRes.results[0], () => {
         throwFail(409, 'duplicate_shop', '已有同名同地址的店铺，请改为补充推荐')
-      }
+      })
       return { submission: submissionFromRow(readRes.results[0]), result }
     }
 
     if (row.kind === 'recommendation') {
-      const shop = await adapter.first(`
-        SELECT s.id, s.name, s.category, s.address, s.normalized_name,
-               (SELECT COUNT(*) FROM recommendations r
-                WHERE r.shop_id = s.id AND r.status = 'published') AS recommendation_count
-        FROM shops s
-        WHERE s.id = ? AND s.status = 'active'
-      `, [payload.shopId])
-      if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
-      if (shop.recommendation_count <= 0) {
-        throwFail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充')
-      }
+      const shop = await loadActiveShopForRecommendation(payload.shopId)
       const rec = normalizeRecommendationInput(payload, shop.category)
       if (!hasRecommendationContent(rec)) throwFail(400, 'invalid_payload', '推荐内容为空')
 
       const recommendationId = newId('rec')
       const result = { shopId: null, recommendationId, reportId: null }
-      const feedbackCount = feedbackCountForRecommendation(rec)
-      const extraSearch = searchTextForRecommendation(rec, {
-        recommenderName: submitter.display_name,
-        category: shop.category,
-      })
+      const extraSearch = searchTextForRecommendation(rec, { recommenderName: submitter.display_name, category: shop.category })
 
       const [claimRes, , , , readRes] = await adapter.batch([
-        {
-          sql: `
-            UPDATE submissions
-            SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
-                result_shop_id = NULL, result_recommendation_id = ?, result_report_id = NULL
-            WHERE id = ? AND status = 'pending'
-              AND EXISTS (
-                SELECT 1 FROM shops s
-                WHERE s.id = ? AND s.status = 'active'
-                  AND (SELECT COUNT(*) FROM recommendations r
-                       WHERE r.shop_id = s.id AND r.status = 'published') > 0
-              )
-          `,
-          params: [reviewer.id, now, noteText, recommendationId, row.id, shop.id],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO recommendations(
-              id, shop_id, origin, user_id, recommender_name, source_tab, source_row,
-              item, address, dishes, price, notes, good_notes, bad_notes, extra_notes,
-              source_feedback_count, sort_order, raw, status, created_at, updated_at, published_at
+        runStmt(`
+          UPDATE submissions
+          SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
+              result_shop_id = NULL, result_recommendation_id = ?, result_report_id = NULL
+          WHERE id = ? AND status = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM shops s
+              WHERE s.id = ? AND s.status = 'active'
+                AND (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published') > 0
             )
-            SELECT ?, ?, 'user', ?, ?, NULL, NULL,
-                   ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM recommendations),
-                   'null', 'published', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?
-            )
-          `,
-          params: [
-            recommendationId, shop.id, submitter.id, submitter.display_name,
-            rec.item, shop.address || null, rec.dishes, rec.price,
-            JSON.stringify(rec.notes), JSON.stringify(rec.goodNotes),
-            JSON.stringify(rec.badNotes), JSON.stringify(rec.extraNotes),
-            feedbackCount, now, now, now,
-            row.id, recommendationId,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: `
-            UPDATE shops
-            SET search_text = CASE
-                WHEN ? = '' THEN search_text
-                WHEN search_text = '' THEN ?
-                ELSE search_text || ' | ' || ?
-              END,
-              updated_at = ?
-            WHERE id = ?
-              AND EXISTS (
-                SELECT 1 FROM submissions
-                WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?
-              )
-          `,
-          params: [extraSearch, extraSearch, extraSearch, now, shop.id, row.id, recommendationId],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO moderation_log(
-              actor_user_id, action, target_type, target_id, submission_id, detail
-            )
-            SELECT ?, 'approve_submission', 'recommendation', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?
-            )
-          `,
-          params: [reviewer.id, recommendationId, row.id, JSON.stringify(result), row.id, recommendationId],
-          mode: 'run',
-        },
-        {
-          sql: submissionQuery('WHERE s.id = ?'),
-          params: [row.id],
-          mode: 'all',
-        },
+        `, [reviewer.id, now, noteText, recommendationId, row.id, shop.id]),
+        approvedRecInsertStmt({ recommendationId, shopId: shop.id, shopAddress: shop.address, submitter, rec, now, submissionId: row.id }),
+        runStmt(`
+          UPDATE shops
+          SET search_text = CASE
+              WHEN ? = '' THEN search_text
+              WHEN search_text = '' THEN ?
+              ELSE search_text || ' | ' || ?
+            END,
+            updated_at = ?
+          WHERE id = ?
+            AND EXISTS (SELECT 1 FROM submissions WHERE id = ? AND status = 'approved' AND result_recommendation_id = ?)
+        `, [extraSearch, extraSearch, extraSearch, now, shop.id, row.id, recommendationId]),
+        approvedModLogStmt({ reviewerId: reviewer.id, kind: 'recommendation', targetId: recommendationId, submissionId: row.id, result, resultCol: 'result_recommendation_id' }),
+        allStmt(submissionQuery('WHERE s.id = ?'), [row.id]),
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
       if (claimRes.changes === 0) {
-        const latest = readRes.results[0]
-        if (!latest) throwFail(404, 'submission_not_found', '找不到这条投稿')
-        if (latest.status !== 'pending') throwFail(409, 'already_reviewed', '这条投稿已经审核过')
-        const checkShop = await adapter.first(`
-          SELECT s.id,
-                 (SELECT COUNT(*) FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published') AS recommendation_count
-          FROM shops s WHERE s.id = ? AND s.status = 'active'
-        `, [shop.id])
-        if (!checkShop) throwFail(404, 'shop_not_found', '找不到这家店铺')
+        assertPendingSubmissionClaim(claimRes, readRes.results[0], () => {})
+        await loadActiveShopForRecommendation(shop.id)
         throwFail(400, 'invalid_target', '黑榜-only 店铺不能在普通推荐里补充')
       }
       return { submission: submissionFromRow(readRes.results[0]), result }
@@ -794,105 +629,52 @@ export function createAsyncCommunityStore(adapter) {
       const targetKind = validateReportTargetKind(payload.targetKind)
       let label
       if (targetKind === 'shop') {
-        const shop = await adapter.first(`
-          SELECT id, name, normalized_name, address FROM shops
-          WHERE id = ? AND status = 'active'
-        `, [payload.shopId])
+        const shop = await adapter.first("SELECT id, name, normalized_name, address FROM shops WHERE id = ? AND status = 'active'", [payload.shopId])
         if (!shop) throwFail(404, 'shop_not_found', '找不到这家店铺')
-        label = {
-          id: shop.id,
-          name: shop.name,
-          normalized_name: shop.normalized_name || matchKey(shop.name),
-          address: shop.address || null,
-        }
+        label = { id: shop.id, name: shop.name, normalized_name: shop.normalized_name || matchKey(shop.name), address: shop.address || null }
       } else {
         const targetLabel = requiredText(payload.targetLabel, '请填写品牌或范围名称', 200)
-        label = {
-          id: null,
-          name: targetLabel,
-          normalized_name: matchKey(targetLabel),
-          address: cleanText(payload.address, 300),
-        }
+        label = { id: null, name: targetLabel, normalized_name: matchKey(targetLabel), address: cleanText(payload.address, 300) }
       }
 
       const reportId = newId('report')
       const result = { shopId: null, recommendationId: null, reportId }
-
-      const claimSql = targetKind === 'shop'
-        ? `
-          UPDATE submissions
-          SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
-              result_shop_id = NULL, result_recommendation_id = NULL, result_report_id = ?
-          WHERE id = ? AND status = 'pending'
-            AND EXISTS (SELECT 1 FROM shops WHERE id = ? AND status = 'active')
-        `
-        : `
-          UPDATE submissions
-          SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
-              result_shop_id = NULL, result_recommendation_id = NULL, result_report_id = ?
-          WHERE id = ? AND status = 'pending'
-        `
+      const claimWhereShop = targetKind === 'shop' ? ' AND EXISTS (SELECT 1 FROM shops WHERE id = ? AND status = \'active\')' : ''
       const claimParams = targetKind === 'shop'
         ? [reviewer.id, now, noteText, reportId, row.id, label.id]
         : [reviewer.id, now, noteText, reportId, row.id]
 
       const [claimRes, , , readRes] = await adapter.batch([
-        { sql: claimSql, params: claimParams, mode: 'run' },
-        {
-          sql: `
-            INSERT INTO reports(
-              id, origin, target_kind, shop_id, target_label, target_normalized,
-              name, normalized_name, address, avoid_dishes, reporter_user_id,
-              reporter_name, image, feedback, extra, raw, status, created_at,
-              updated_at, published_at
-            )
-            SELECT ?, 'user', ?, ?, ?, ?,
-                   ?, ?, ?, ?, ?,
-                   ?, ?, ?, ?, 'null', 'published', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_report_id = ?
-            )
-          `,
-          params: [
-            reportId, targetKind, targetKind === 'shop' ? label.id : null,
-            label.name, label.normalized_name,
-            label.name, label.normalized_name,
-            targetKind === 'shop' ? (label.address || payload.address || null) : (payload.address || null),
-            payload.avoidDishes || null, submitter.id, submitter.display_name,
-            payload.image || null, payload.feedback || null, payload.extra || null,
-            now, now, now,
-            row.id, reportId,
-          ],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO moderation_log(
-              actor_user_id, action, target_type, target_id, submission_id, detail
-            )
-            SELECT ?, 'approve_submission', 'report', ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM submissions
-              WHERE id = ? AND status = 'approved' AND result_report_id = ?
-            )
-          `,
-          params: [reviewer.id, reportId, row.id, JSON.stringify(result), row.id, reportId],
-          mode: 'run',
-        },
-        {
-          sql: submissionQuery('WHERE s.id = ?'),
-          params: [row.id],
-          mode: 'all',
-        },
+        runStmt(`
+          UPDATE submissions
+          SET status = 'approved', reviewer_user_id = ?, reviewed_at = ?, decision_note = ?,
+              result_shop_id = NULL, result_recommendation_id = NULL, result_report_id = ?
+          WHERE id = ? AND status = 'pending'${claimWhereShop}
+        `, claimParams),
+        runStmt(`
+          INSERT INTO reports(
+            id, origin, target_kind, shop_id, target_label, target_normalized,
+            name, normalized_name, address, avoid_dishes, reporter_user_id,
+            reporter_name, image, feedback, extra, raw, status, created_at, updated_at, published_at
+          )
+          SELECT ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'null', 'published', ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM submissions WHERE id = ? AND status = 'approved' AND result_report_id = ?)
+        `, [
+          reportId, targetKind, targetKind === 'shop' ? label.id : null,
+          label.name, label.normalized_name, label.name, label.normalized_name,
+          targetKind === 'shop' ? (label.address || payload.address || null) : (payload.address || null),
+          payload.avoidDishes || null, submitter.id, submitter.display_name,
+          payload.image || null, payload.feedback || null, payload.extra || null,
+          now, now, now, row.id, reportId,
+        ]),
+        approvedModLogStmt({ reviewerId: reviewer.id, kind: 'report', targetId: reportId, submissionId: row.id, result, resultCol: 'result_report_id' }),
+        allStmt(submissionQuery('WHERE s.id = ?'), [row.id]),
+        BUMP_CATALOG_VERSION_STMT,
       ])
 
-      if (claimRes.changes === 0) {
-        const latest = readRes.results[0]
-        if (!latest) throwFail(404, 'submission_not_found', '找不到这条投稿')
-        if (latest.status !== 'pending') throwFail(409, 'already_reviewed', '这条投稿已经审核过')
+      assertPendingSubmissionClaim(claimRes, readRes.results[0], () => {
         throwFail(404, 'shop_not_found', '找不到这家店铺')
-      }
+      })
       return { submission: submissionFromRow(readRes.results[0]), result }
     }
 
@@ -920,29 +702,21 @@ export function createAsyncCommunityStore(adapter) {
     if (!shop) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有评价入口')
 
     const now = nowIso()
-    const newReviewId = newId('review')
     const [, readRes] = await adapter.batch([
-      {
-        sql: `
-          INSERT INTO shop_reviews(id, shop_id, user_id, content, status, created_at, updated_at)
-          SELECT ?, ?, ?, ?, 'visible', ?, ?
-          WHERE EXISTS (SELECT 1 FROM shops WHERE id = ? AND status = 'active')
-          ON CONFLICT(user_id, shop_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-        `,
-        params: [newReviewId, shopId, userId, text, now, now, shopId],
-        mode: 'run',
-      },
-      {
-        sql: `
-          SELECT r.*, u.display_name AS user_name
-          FROM shop_reviews r
-          JOIN users u ON u.id = r.user_id
-          WHERE r.shop_id = ? AND r.user_id = ?
-          LIMIT 1
-        `,
-        params: [shopId, userId],
-        mode: 'all',
-      },
+      runStmt(`
+        INSERT INTO shop_reviews(id, shop_id, user_id, content, status, created_at, updated_at)
+        SELECT ?, ?, ?, ?, 'visible', ?, ?
+        WHERE EXISTS (SELECT 1 FROM shops WHERE id = ? AND status = 'active')
+        ON CONFLICT(user_id, shop_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
+      `, [newId('review'), shopId, userId, text, now, now, shopId]),
+      allStmt(`
+        SELECT r.*, u.display_name AS user_name
+        FROM shop_reviews r
+        JOIN users u ON u.id = r.user_id
+        WHERE r.shop_id = ? AND r.user_id = ?
+        LIMIT 1
+      `, [shopId, userId]),
+      BUMP_CATALOG_VERSION_STMT,
     ])
     const saved = readRes.results[0]
     if (!saved) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有评价入口')
@@ -951,10 +725,10 @@ export function createAsyncCommunityStore(adapter) {
 
   async function withdrawShopReview({ userId, shopId }) {
     await requireActiveUser(userId)
-    const result = await adapter.run(
-      'DELETE FROM shop_reviews WHERE user_id = ? AND shop_id = ?',
-      [userId, shopId],
-    )
+    const [result] = await adapter.batch([
+      runStmt('DELETE FROM shop_reviews WHERE user_id = ? AND shop_id = ?', [userId, shopId]),
+      BUMP_CATALOG_VERSION_STMT,
+    ])
     return { withdrawn: result.changes > 0 }
   }
 
@@ -966,10 +740,7 @@ export function createAsyncCommunityStore(adapter) {
       JOIN users u ON u.id = r.user_id
       ORDER BY r.updated_at DESC, r.id DESC
     `)
-    return rows.map((row) => ({
-      ...reviewFromRow(row),
-      shopName: row.shop_name,
-    }))
+    return rows.map((row) => ({ ...reviewFromRow(row), shopName: row.shop_name }))
   }
 
   async function setReviewVisibility({ actorUserId, reviewId, hidden }) {
@@ -983,47 +754,28 @@ export function createAsyncCommunityStore(adapter) {
     if (before.status !== nextStatus) {
       const now = nowIso()
       const hiddenAt = hidden ? now : null
-      const hiddenBy = hidden ? actorUserId : null
+      const action = hidden ? 'hide_shop_review' : 'unhide_shop_review'
+      const detail = JSON.stringify({ shopId: before.shop_id, previousStatus: before.status, status: nextStatus })
       await adapter.batch([
-        {
-          sql: `
-            UPDATE shop_reviews
-            SET status = ?, hidden_at = ?, hidden_by_user_id = ?
-            WHERE id = ? AND status = ?
-          `,
-          params: [nextStatus, hiddenAt, hiddenBy, reviewId, before.status],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
-            SELECT ?, ?, 'shop_review', ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM shop_reviews
-              WHERE id = ? AND status = ?
-                AND ((? IS NULL AND hidden_at IS NULL) OR hidden_at = ?)
+        runStmt(`
+          UPDATE shop_reviews
+          SET status = ?, hidden_at = ?, hidden_by_user_id = ?
+          WHERE id = ? AND status = ?
+        `, [nextStatus, hiddenAt, hidden ? actorUserId : null, reviewId, before.status]),
+        runStmt(`
+          INSERT INTO moderation_log(actor_user_id, action, target_type, target_id, detail)
+          SELECT ?, ?, 'shop_review', ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM shop_reviews
+            WHERE id = ? AND status = ? AND ((? IS NULL AND hidden_at IS NULL) OR hidden_at = ?)
+          )
+            AND NOT EXISTS (
+              SELECT 1 FROM moderation_log
+              WHERE target_type = 'shop_review' AND target_id = ? AND action = ? AND detail = ?
+                AND created_at >= datetime('now', '-2 seconds')
             )
-              AND NOT EXISTS (
-                SELECT 1 FROM moderation_log
-                WHERE target_type = 'shop_review' AND target_id = ? AND action = ? AND detail = ?
-                  AND created_at >= datetime('now', '-2 seconds')
-              )
-          `,
-          params: [
-            actorUserId,
-            hidden ? 'hide_shop_review' : 'unhide_shop_review',
-            reviewId,
-            JSON.stringify({ shopId: before.shop_id, previousStatus: before.status, status: nextStatus }),
-            reviewId,
-            nextStatus,
-            hiddenAt,
-            hiddenAt,
-            reviewId,
-            hidden ? 'hide_shop_review' : 'unhide_shop_review',
-            JSON.stringify({ shopId: before.shop_id, previousStatus: before.status, status: nextStatus }),
-          ],
-          mode: 'run',
-        },
+        `, [actorUserId, action, reviewId, detail, reviewId, nextStatus, hiddenAt, hiddenAt, reviewId, action, detail]),
+        BUMP_CATALOG_VERSION_STMT,
       ])
     }
     return findReviewWithUser(reviewId)
@@ -1045,24 +797,15 @@ export function createAsyncCommunityStore(adapter) {
     if (ttlSeconds <= 0 || ttlSeconds > 3600) throwFail(400, 'invalid_ttl', '登录状态有效期无效')
 
     const state = newSessionToken()
-    const stateHash = await sha256Hex(state)
     const now = nowIso()
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString()
 
     await adapter.batch([
-      {
-        sql: 'DELETE FROM oauth_states WHERE consumed_at IS NOT NULL OR expires_at <= ?',
-        params: [now],
-        mode: 'run',
-      },
-      {
-        sql: `
-          INSERT INTO oauth_states(id, provider, channel, mode, user_id, invite_id, expires_at, created_at)
-          VALUES (?, 'wechat', ?, ?, ?, ?, ?, ?)
-        `,
-        params: [stateHash, channel, mode, userId, inviteId, expiresAt, now],
-        mode: 'run',
-      },
+      runStmt('DELETE FROM oauth_states WHERE consumed_at IS NOT NULL OR expires_at <= ?', [now]),
+      runStmt(`
+        INSERT INTO oauth_states(id, provider, channel, mode, user_id, invite_id, expires_at, created_at)
+        VALUES (?, 'wechat', ?, ?, ?, ?, ?, ?)
+      `, [await sha256Hex(state), channel, mode, userId, inviteId, expiresAt, now]),
     ])
     return { state, expiresAt }
   }
@@ -1075,41 +818,17 @@ export function createAsyncCommunityStore(adapter) {
     const now = nowIso()
 
     const [updateRes, readRes] = await adapter.batch([
-      {
-        sql: `
-          UPDATE oauth_states
-          SET consumed_at = ?
-          WHERE id = ? AND consumed_at IS NULL AND expires_at > ?
-        `,
-        params: [now, id, now],
-        mode: 'run',
-      },
-      {
-        sql: 'SELECT channel, mode, user_id, invite_id FROM oauth_states WHERE id = ? LIMIT 1',
-        params: [id],
-        mode: 'all',
-      },
+      runStmt('UPDATE oauth_states SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?', [now, id, now]),
+      allStmt('SELECT channel, mode, user_id, invite_id FROM oauth_states WHERE id = ? LIMIT 1', [id]),
     ])
-
     if (updateRes.changes === 0) return null
     const row = readRes.results[0]
-    if (!row) return null
-    return {
-      channel: row.channel,
-      mode: row.mode,
-      userId: row.user_id || null,
-      inviteId: row.invite_id || null,
-    }
+    return row ? { channel: row.channel, mode: row.mode, userId: row.user_id || null, inviteId: row.invite_id || null } : null
   }
 
-  async function loginWithWechat({ channel, appId, openid, unionid, nickname, avatarUrl, inviteId = null }) {
-    if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
-    const cleanAppId = cleanText(appId, 120)
-    const cleanOpenid = cleanText(openid, 120)
-    if (!cleanAppId || !cleanOpenid) throwFail(400, 'invalid_identity', '微信身份信息不完整')
-    const cleanUnionid = cleanText(unionid, 120)
-    const displayNickname = cleanText(nickname, 80)
-    const avatar = cleanText(avatarUrl, 500)
+  async function loginWithWechat(input) {
+    const identity = parseWechatIdentityInput(input)
+    const inviteId = input.inviteId ?? null
     const now = nowIso()
 
     const exact = await adapter.first(`
@@ -1118,35 +837,21 @@ export function createAsyncCommunityStore(adapter) {
       JOIN users u ON u.id = ai.user_id
       WHERE ai.provider = 'wechat' AND ai.app_id = ? AND ai.openid = ?
       LIMIT 1
-    `, [cleanAppId, cleanOpenid])
+    `, [identity.appId, identity.openid])
 
     const token = newSessionToken()
     const tokenHash = await sha256Hex(token)
-    const sessionId = newId('session')
-    const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString()
-
+    const expiresAt = sessionExpiryIso()
     let user = null
     const statements = []
 
     if (exact) {
       if (exact.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
-      statements.push({
-        sql: `
-          UPDATE auth_identities SET
-            unionid = COALESCE(?, unionid),
-            nickname = COALESCE(?, nickname),
-            avatar_url = COALESCE(?, avatar_url),
-            last_login_at = ?,
-            updated_at = ?
-          WHERE id = ?
-        `,
-        params: [cleanUnionid, displayNickname, avatar, now, now, exact.identity_id],
-        mode: 'run',
-      })
+      statements.push(wechatUpdateStmt(exact.identity_id, identity, now))
       user = exact
     }
 
-    if (!user && cleanUnionid) {
+    if (!user && identity.unionid) {
       const matches = await adapter.all(`
         SELECT u.id, u.display_name, u.role, u.status
         FROM auth_identities ai
@@ -1154,26 +859,14 @@ export function createAsyncCommunityStore(adapter) {
         WHERE ai.provider = 'wechat' AND ai.unionid = ?
         GROUP BY u.id
         LIMIT 2
-      `, [cleanUnionid])
+      `, [identity.unionid])
       if (matches.length > 1) throwFail(409, 'wechat_identity_conflict', '该微信关联了多个账号，请联系管理员')
       if (matches.length === 1) {
         user = matches[0]
         if (user.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
-        const sameChannel = await adapter.first(
-          'SELECT id FROM auth_identities WHERE user_id = ? AND channel = ? LIMIT 1',
-          [user.id, channel],
-        )
+        const sameChannel = await adapter.first('SELECT id FROM auth_identities WHERE user_id = ? AND channel = ? LIMIT 1', [user.id, identity.channel])
         if (sameChannel) throwFail(409, 'wechat_identity_conflict', '该账号已绑定另一个微信身份')
-        statements.push({
-          sql: `
-            INSERT INTO auth_identities(
-              id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
-              created_at, updated_at, last_login_at
-            ) VALUES (?, ?, 'wechat', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-          params: [newId('wechat'), user.id, channel, cleanAppId, cleanOpenid, cleanUnionid, displayNickname, avatar, now, now, now],
-          mode: 'run',
-        })
+        statements.push(wechatInsertStmt(user.id, identity, now))
       }
     }
 
@@ -1184,123 +877,59 @@ export function createAsyncCommunityStore(adapter) {
       const bound = await adapter.first('SELECT id FROM auth_identities WHERE user_id = ? LIMIT 1', [invite.user_id])
       if (bound) throwFail(409, 'wechat_already_bound', '该账号已绑定微信；请先用登录码登录后再绑定')
       statements.push(
-        {
-          sql: `
-            INSERT INTO auth_identities(
-              id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
-              created_at, updated_at, last_login_at
-            ) VALUES (?, ?, 'wechat', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-          params: [newId('wechat'), invite.user_id, channel, cleanAppId, cleanOpenid, cleanUnionid, displayNickname, avatar, now, now, now],
-          mode: 'run',
-        },
-        {
-          sql: 'UPDATE invite_codes SET last_used_at = ? WHERE id = ?',
-          params: [now, invite.invite_id],
-          mode: 'run',
-        },
+        wechatInsertStmt(invite.user_id, identity, now),
+        runStmt('UPDATE invite_codes SET last_used_at = ? WHERE id = ?', [now, invite.invite_id]),
       )
-      user = {
-        id: invite.user_id,
-        display_name: invite.display_name,
-        role: invite.role,
-        status: invite.status,
-      }
+      user = { id: invite.user_id, display_name: invite.display_name, role: invite.role, status: invite.status }
     }
 
     if (!user) {
       const userId = newId('user')
-      const displayName = displayNickname || '微信用户'
+      const displayName = identity.nickname || '微信用户'
       statements.push(
-        {
-          sql: `
-            INSERT INTO users(id, display_name, role, status, created_at, updated_at)
-            VALUES (?, ?, 'member', 'active', ?, ?)
-          `,
-          params: [userId, displayName, now, now],
-          mode: 'run',
-        },
-        {
-          sql: `
-            INSERT INTO auth_identities(
-              id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
-              created_at, updated_at, last_login_at
-            ) VALUES (?, ?, 'wechat', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-          params: [newId('wechat'), userId, channel, cleanAppId, cleanOpenid, cleanUnionid, displayNickname, avatar, now, now, now],
-          mode: 'run',
-        },
+        runStmt(INSERT_USER_SQL, [userId, displayName, 'member', now, now]),
+        wechatInsertStmt(userId, identity, now),
       )
       user = { id: userId, display_name: displayName, role: 'member', status: 'active' }
     }
 
-    statements.push({
-      sql: `
-        INSERT INTO sessions(id, token_hash, user_id, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?)
-      `,
-      params: [sessionId, tokenHash, user.id, now, expiresAt],
-      mode: 'run',
-    })
-
+    statements.push(runStmt(INSERT_SESSION_SQL, [newId('session'), tokenHash, user.id, now, expiresAt]))
     await adapter.batch(statements)
-    return {
-      user: await buildSessionUser(user),
-      token,
-      expiresAt,
-    }
+    return { user: await buildSessionUser(user), token, expiresAt }
   }
 
-  async function bindWechatIdentity({ userId, channel, appId, openid, unionid, nickname, avatarUrl }) {
-    if (!WECHAT_CHANNELS.has(channel)) throwFail(400, 'invalid_channel', '不支持的微信登录通道')
-    const cleanAppId = cleanText(appId, 120)
-    const cleanOpenid = cleanText(openid, 120)
-    if (!cleanAppId || !cleanOpenid) throwFail(400, 'invalid_identity', '微信身份信息不完整')
-    const cleanUnionid = cleanText(unionid, 120)
-    const displayNickname = cleanText(nickname, 80)
-    const avatar = cleanText(avatarUrl, 500)
+  async function bindWechatIdentity(input) {
+    const identity = parseWechatIdentityInput(input)
+    const userId = input.userId
     const activeUser = await requireActiveUser(userId)
     const now = nowIso()
 
-    const exact = await adapter.first(`
-      SELECT id, user_id FROM auth_identities
-      WHERE provider = 'wechat' AND app_id = ? AND openid = ?
-      LIMIT 1
-    `, [cleanAppId, cleanOpenid])
+    const exact = await adapter.first(
+      "SELECT id, user_id FROM auth_identities WHERE provider = 'wechat' AND app_id = ? AND openid = ? LIMIT 1",
+      [identity.appId, identity.openid],
+    )
     if (exact) {
       if (exact.user_id !== userId) throwFail(409, 'wechat_account_in_use', '这个微信已绑定其他账号')
-      await adapter.run(`
-        UPDATE auth_identities SET
-          unionid = COALESCE(?, unionid),
-          nickname = COALESCE(?, nickname),
-          avatar_url = COALESCE(?, avatar_url),
-          last_login_at = ?,
-          updated_at = ?
-        WHERE id = ?
-      `, [cleanUnionid, displayNickname, avatar, now, now, exact.id])
+      const upd = wechatUpdateStmt(exact.id, identity, now)
+      await adapter.run(upd.sql, upd.params)
       return buildSessionUser(activeUser)
     }
 
-    if (cleanUnionid) {
-      const conflict = await adapter.first(`
-        SELECT 1 AS hit FROM auth_identities
-        WHERE provider = 'wechat' AND unionid = ? AND user_id <> ?
-        LIMIT 1
-      `, [cleanUnionid, userId])
+    if (identity.unionid) {
+      const conflict = await adapter.first(
+        "SELECT 1 AS hit FROM auth_identities WHERE provider = 'wechat' AND unionid = ? AND user_id <> ? LIMIT 1",
+        [identity.unionid, userId],
+      )
       if (conflict) throwFail(409, 'wechat_unionid_in_use', '这个微信已关联其他账号')
     }
     const sameChannel = await adapter.first(
       'SELECT id FROM auth_identities WHERE user_id = ? AND channel = ? LIMIT 1',
-      [userId, channel],
+      [userId, identity.channel],
     )
     if (sameChannel) throwFail(409, 'wechat_already_bound', '该账号已绑定此微信登录通道')
 
-    await adapter.run(`
-      INSERT INTO auth_identities(
-        id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
-        created_at, updated_at, last_login_at
-      ) VALUES (?, ?, 'wechat', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [newId('wechat'), userId, channel, cleanAppId, cleanOpenid, cleanUnionid, displayNickname, avatar, now, now, now])
+    const ins = wechatInsertStmt(userId, identity, now)
+    await adapter.run(ins.sql, ins.params)
     return buildSessionUser(activeUser)
   }
 
@@ -1334,119 +963,45 @@ export function createAsyncCommunityStore(adapter) {
     `, [recId])
     if (!target) throwFail(404, 'not_found', '找不到这条推荐，或它已下架')
 
-    const existing = actor.kind === 'user'
-      ? await adapter.first(
-          'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
-          [actor.userId, target.id],
-        )
-      : await adapter.first(
-          'SELECT value FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?',
-          [actor.guestHash, target.id],
-        )
+    const table = actor.kind === 'user' ? 'recommendation_votes' : 'guest_recommendation_votes'
+    const keyCol = actor.kind === 'user' ? 'user_id' : 'guest_hash'
+    const keyVal = actor.kind === 'user' ? actor.userId : actor.guestHash
 
+    const existing = await adapter.first(
+      `SELECT value FROM ${table} WHERE ${keyCol} = ? AND recommendation_id = ?`,
+      [keyVal, target.id],
+    )
     const now = nowIso()
-    let writeStmt
-    if (existing?.value === vote) {
-      writeStmt = actor.kind === 'user'
-        ? {
-            sql: 'DELETE FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ? AND value = ?',
-            params: [actor.userId, target.id, vote],
-            mode: 'run',
-          }
-        : {
-            sql: 'DELETE FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ? AND value = ?',
-            params: [actor.guestHash, target.id, vote],
-            mode: 'run',
-          }
-    } else if (actor.kind === 'user') {
-      writeStmt = {
-        sql: `
-          INSERT INTO recommendation_votes(user_id, recommendation_id, value, created_at)
+    const writeStmt = existing?.value === vote
+      ? runStmt(`DELETE FROM ${table} WHERE ${keyCol} = ? AND recommendation_id = ? AND value = ?`, [keyVal, target.id, vote])
+      : runStmt(`
+          INSERT INTO ${table}(${keyCol}, recommendation_id, value, created_at)
           SELECT ?, ?, ?, ?
           WHERE EXISTS (
             SELECT 1 FROM recommendations r JOIN shops s ON s.id = r.shop_id
             WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
           )
-          ON CONFLICT(user_id, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
-        `,
-        params: [actor.userId, target.id, vote, now, target.id],
-        mode: 'run',
-      }
-    } else {
-      writeStmt = {
-        sql: `
-          INSERT INTO guest_recommendation_votes(guest_hash, recommendation_id, value, created_at)
-          SELECT ?, ?, ?, ?
-          WHERE EXISTS (
-            SELECT 1 FROM recommendations r JOIN shops s ON s.id = r.shop_id
-            WHERE r.id = ? AND r.status = 'published' AND s.status = 'active'
-          )
-          ON CONFLICT(guest_hash, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
-        `,
-        params: [actor.guestHash, target.id, vote, now, target.id],
-        mode: 'run',
-      }
-    }
-
-    const readVoteStmt = actor.kind === 'user'
-      ? {
-          sql: 'SELECT value FROM recommendation_votes WHERE user_id = ? AND recommendation_id = ?',
-          params: [actor.userId, target.id],
-          mode: 'all',
-        }
-      : {
-          sql: 'SELECT value FROM guest_recommendation_votes WHERE guest_hash = ? AND recommendation_id = ?',
-          params: [actor.guestHash, target.id],
-          mode: 'all',
-        }
+          ON CONFLICT(${keyCol}, recommendation_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
+        `, [keyVal, target.id, vote, now, target.id])
 
     const [, voteAfterBatch, userCountsBatch, guestCountsBatch, checkinBatch, shopStatsBatch] = await adapter.batch([
       writeStmt,
-      readVoteStmt,
-      {
-        sql: `
-          SELECT
-            COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
-            COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
-          FROM recommendation_votes
-          WHERE recommendation_id = ?
-        `,
-        params: [target.id],
-        mode: 'all',
-      },
-      {
-        sql: `
-          SELECT
-            COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) AS likes,
-            COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0) AS dislikes
-          FROM guest_recommendation_votes
-          WHERE recommendation_id = ?
-        `,
-        params: [target.id],
-        mode: 'all',
-      },
-      {
-        sql: 'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?',
-        params: [actor.actorKey, target.shop_id],
-        mode: 'all',
-      },
-      {
-        sql: `
-          SELECT st.site_like_count, st.site_dislike_count, st.site_checkin_count
-          FROM shops s
-          JOIN shop_stats st ON st.shop_id = s.id
-          WHERE s.id = ? AND s.status = 'active'
-        `,
-        params: [target.shop_id],
-        mode: 'all',
-      },
+      allStmt(`SELECT value FROM ${table} WHERE ${keyCol} = ? AND recommendation_id = ?`, [keyVal, target.id]),
+      allStmt(VOTE_COUNT_SQL('recommendation_votes'), [target.id]),
+      allStmt(VOTE_COUNT_SQL('guest_recommendation_votes'), [target.id]),
+      allStmt('SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', [actor.actorKey, target.shop_id]),
+      allStmt(`
+        SELECT st.site_like_count, st.site_dislike_count, st.site_checkin_count
+        FROM shops s
+        JOIN shop_stats st ON st.shop_id = s.id
+        WHERE s.id = ? AND s.status = 'active'
+      `, [target.shop_id]),
+      BUMP_CATALOG_VERSION_STMT,
     ])
 
     const shopCounts = shopStatsBatch.results[0]
     if (!shopCounts) throwFail(404, 'not_found', '找不到这条推荐，或它已下架')
     const nextValue = voteAfterBatch.results[0]?.value ?? 0
-    const recLikes = Number(userCountsBatch.results[0]?.likes ?? 0) + Number(guestCountsBatch.results[0]?.likes ?? 0)
-    const recDislikes = Number(userCountsBatch.results[0]?.dislikes ?? 0) + Number(guestCountsBatch.results[0]?.dislikes ?? 0)
 
     return {
       recommendationId: target.id,
@@ -1454,8 +1009,8 @@ export function createAsyncCommunityStore(adapter) {
       value: nextValue,
       liked: nextValue === 1,
       disliked: nextValue === -1,
-      siteLikes: recLikes,
-      siteDislikes: recDislikes,
+      siteLikes: Number(userCountsBatch.results[0]?.likes ?? 0) + Number(guestCountsBatch.results[0]?.likes ?? 0),
+      siteDislikes: Number(userCountsBatch.results[0]?.dislikes ?? 0) + Number(guestCountsBatch.results[0]?.dislikes ?? 0),
       shopSiteLikes: shopCounts.site_like_count ?? 0,
       shopSiteDislikes: shopCounts.site_dislike_count ?? 0,
       shopSiteCheckins: shopCounts.site_checkin_count ?? 0,
@@ -1468,8 +1023,8 @@ export function createAsyncCommunityStore(adapter) {
     const shop = await adapter.first(`
       SELECT s.id
       FROM shops s
-      JOIN shop_stats st ON st.shop_id = s.id
-      WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
+      WHERE s.id = ? AND s.status = 'active'
+        AND EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published')
     `, [shopId])
     if (!shop) throwFail(404, 'not_found', '找不到这家店铺，或这家店铺没有打卡入口')
 
@@ -1480,29 +1035,23 @@ export function createAsyncCommunityStore(adapter) {
     const now = nowIso()
 
     const writeStmt = existing
-      ? {
-          sql: 'DELETE FROM shop_checkins WHERE actor_key = ? AND shop_id = ?',
-          params: [actor.actorKey, shopId],
-          mode: 'run',
-        }
-      : {
-          sql: `
-            INSERT INTO shop_checkins(actor_key, shop_id, user_id, created_at)
-            SELECT ?, ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM shops s JOIN shop_stats st ON st.shop_id = s.id
-              WHERE s.id = ? AND s.status = 'active' AND st.recommendation_count > 0
-            )
-            ON CONFLICT(actor_key, shop_id) DO NOTHING
-          `,
-          params: [actor.actorKey, shopId, actor.userId, now, shopId],
-          mode: 'run',
-        }
+      ? runStmt('DELETE FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', [actor.actorKey, shopId])
+      : runStmt(`
+          INSERT INTO shop_checkins(actor_key, shop_id, user_id, created_at)
+          SELECT ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM shops s
+            WHERE s.id = ? AND s.status = 'active'
+              AND EXISTS (SELECT 1 FROM recommendations r WHERE r.shop_id = s.id AND r.status = 'published')
+          )
+          ON CONFLICT(actor_key, shop_id) DO NOTHING
+        `, [actor.actorKey, shopId, actor.userId, now, shopId])
 
     const [, checkinAfterBatch, statsBatch] = await adapter.batch([
       writeStmt,
-      { sql: 'SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', params: [actor.actorKey, shopId], mode: 'all' },
-      { sql: `${SHOP_STATS_FOR_FEEDBACK_SQL} AND s.status = 'active' AND st.recommendation_count > 0`, params: [shopId], mode: 'all' },
+      allStmt('SELECT 1 AS checked FROM shop_checkins WHERE actor_key = ? AND shop_id = ?', [actor.actorKey, shopId]),
+      allStmt(`${SHOP_STATS_FOR_FEEDBACK_SQL} AND s.status = 'active' AND st.recommendation_count > 0`, [shopId]),
+      BUMP_CATALOG_VERSION_STMT,
     ])
 
     const after = statsBatch.results[0]

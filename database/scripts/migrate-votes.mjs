@@ -4,80 +4,33 @@
  * `guest_recommendation_votes`, `legacy_shop_votes`), ensure `shop_checkins`,
  * covering indexes, status-scoped sheet unique indexes, and latest `shop_stats`.
  *
- * Idempotent and backed up before changing the runtime database.
+ * Extracts all DDL directly from `database/d1/0001_init.sql` (single source of truth).
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { backupDatabase } from './backup-db.mjs'
-import { hasFlag, parseFlag } from '../lib/cli-args.mjs'
+import {
+  DEFAULT_D1_SCHEMA,
+  DEFAULT_DB,
+  extractInitStatements,
+  extractViewDefinition,
+  parseMigrationCliArgs,
+  tableExists,
+} from './_sqlite.mjs'
 
-const HERE = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_DB = resolve(HERE, '../data/szms.sqlite')
-const SCHEMA_PATH = resolve(HERE, '../schema-v2.sql')
+const VOTE_DDL_NAMES = [
+  'recommendation_votes', 'idx_recommendation_votes_recommendation', 'idx_recommendation_votes_rec_value',
+  'guest_recommendation_votes', 'idx_guest_recommendation_votes_rec',
+  'legacy_shop_votes', 'idx_legacy_shop_votes_shop', 'idx_legacy_shop_votes_shop_value',
+  'shop_checkins', 'idx_shop_checkins_shop', 'idx_shop_checkins_user',
+  'idx_submissions_submitter_status',
+]
 
-const DDL = `
-CREATE TABLE IF NOT EXISTS recommendation_votes (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  recommendation_id TEXT NOT NULL REFERENCES recommendations(id) ON DELETE CASCADE,
-  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id, recommendation_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_recommendation_votes_recommendation
-  ON recommendation_votes(recommendation_id);
-CREATE INDEX IF NOT EXISTS idx_recommendation_votes_rec_value
-  ON recommendation_votes(recommendation_id, value);
-
-CREATE TABLE IF NOT EXISTS guest_recommendation_votes (
-  guest_hash TEXT NOT NULL,
-  recommendation_id TEXT NOT NULL REFERENCES recommendations(id) ON DELETE CASCADE,
-  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (guest_hash, recommendation_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_guest_recommendation_votes_rec
-  ON guest_recommendation_votes(recommendation_id, value);
-
-CREATE TABLE IF NOT EXISTS legacy_shop_votes (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
-  value INTEGER NOT NULL DEFAULT 1 CHECK (value IN (-1, 1)),
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id, shop_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_legacy_shop_votes_shop ON legacy_shop_votes(shop_id);
-CREATE INDEX IF NOT EXISTS idx_legacy_shop_votes_shop_value ON legacy_shop_votes(shop_id, value);
-
-CREATE TABLE IF NOT EXISTS shop_checkins (
-  actor_key TEXT NOT NULL,
-  shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
-  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (actor_key, shop_id),
-  CHECK ((user_id IS NOT NULL AND actor_key = 'user:' || user_id)
-      OR (user_id IS NULL AND SUBSTR(actor_key, 1, 6) = 'guest:' AND LENGTH(actor_key) > 6))
-);
-
-CREATE INDEX IF NOT EXISTS idx_shop_checkins_shop ON shop_checkins(shop_id);
-CREATE INDEX IF NOT EXISTS idx_shop_checkins_user ON shop_checkins(user_id);
-CREATE INDEX IF NOT EXISTS idx_submissions_submitter_status ON submissions(submitter_user_id, status);
-`
-
-export function extractShopStatsViewDefinition(schemaPath = SCHEMA_PATH) {
-  const schema = readFileSync(schemaPath, 'utf8')
-  const match = schema.match(/CREATE VIEW(?:\s+IF\s+NOT\s+EXISTS)?\s+shop_stats[\s\S]*?;(?:\r?\n|$)/)
-  if (!match) throw new Error('找不到 shop_stats 视图定义')
-  return match[0].trimEnd().replace(/;$/, '')
-}
-
-function tableExists(db, name) {
-  return Boolean(db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name))
+export function extractShopStatsViewDefinition(schemaPath = DEFAULT_D1_SCHEMA) {
+  return extractViewDefinition('shop_stats', schemaPath)
 }
 
 export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, backup = true, backupDir } = {}) {
@@ -85,13 +38,8 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
   if (!existsSync(resolved)) throw new Error(`数据库不存在：${resolved}`)
 
   let db = new DatabaseSync(resolved)
-  let hasOldVotes = false
-  let hasOldGuestVotes = false
-  let hasNewTables = false
-  let hasCoveringIndexes = false
-  let needsRecIdxUpdate = false
-  let needsReportIdxUpdate = false
-  let viewUpToDate = false
+  let hasOldVotes = false, hasOldGuestVotes = false, hasNewTables = false
+  let hasCoveringIndexes = false, needsRecIdxUpdate = false, needsReportIdxUpdate = false, viewUpToDate = false
 
   try {
     db.exec('PRAGMA busy_timeout = 10000')
@@ -100,48 +48,30 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
     }
     hasOldVotes = tableExists(db, 'votes')
     hasOldGuestVotes = tableExists(db, 'guest_votes')
-    hasNewTables = tableExists(db, 'recommendation_votes')
-      && tableExists(db, 'guest_recommendation_votes')
-      && tableExists(db, 'legacy_shop_votes')
-      && tableExists(db, 'shop_checkins')
+    hasNewTables = ['recommendation_votes', 'guest_recommendation_votes', 'legacy_shop_votes', 'shop_checkins']
+      .every((name) => tableExists(db, name))
 
     const indexes = new Map(
-      db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index'").all()
-        .map((row) => [row.name, row.sql ?? '']),
+      db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index'").all().map((row) => [row.name, row.sql ?? '']),
     )
-    hasCoveringIndexes = indexes.has('idx_recommendation_votes_rec_value')
-      && indexes.has('idx_guest_recommendation_votes_rec')
-      && indexes.has('idx_legacy_shop_votes_shop_value')
-      && indexes.has('idx_shop_checkins_shop')
-      && indexes.has('idx_submissions_submitter_status')
+    hasCoveringIndexes = [
+      'idx_recommendation_votes_rec_value', 'idx_guest_recommendation_votes_rec',
+      'idx_legacy_shop_votes_shop_value', 'idx_shop_checkins_shop', 'idx_submissions_submitter_status',
+    ].every((name) => indexes.has(name))
 
-    const recIdxSql = indexes.get('ux_recommendations_sheet_row') ?? ''
-    needsRecIdxUpdate = Boolean(recIdxSql) && !recIdxSql.includes("status = 'published'")
-    const reportIdxSql = indexes.get('ux_reports_sheet_row') ?? ''
-    needsReportIdxUpdate = Boolean(reportIdxSql) && !reportIdxSql.includes("status = 'published'")
+    needsRecIdxUpdate = Boolean(indexes.get('ux_recommendations_sheet_row'))
+      && !indexes.get('ux_recommendations_sheet_row').includes("status = 'published'")
+    needsReportIdxUpdate = Boolean(indexes.get('ux_reports_sheet_row'))
+      && !indexes.get('ux_reports_sheet_row').includes("status = 'published'")
 
-    const view = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'shop_stats'").get()
-    const viewSql = view?.sql ?? ''
-    viewUpToDate = Boolean(
-      viewSql.includes('recommendation_votes')
-        && viewSql.includes('guest_recommendation_votes')
-        && viewSql.includes('legacy_shop_votes')
-        && viewSql.includes('legacy_like_count')
-        && viewSql.includes('site_checkin_count'),
-    )
+    const viewSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'shop_stats'").get()?.sql ?? ''
+    viewUpToDate = ['recommendation_votes', 'guest_recommendation_votes', 'legacy_shop_votes', 'legacy_like_count', 'site_checkin_count']
+      .every((token) => viewSql.includes(token))
   } finally {
     db.close()
   }
 
-  if (
-    !hasOldVotes
-    && !hasOldGuestVotes
-    && hasNewTables
-    && hasCoveringIndexes
-    && !needsRecIdxUpdate
-    && !needsReportIdxUpdate
-    && viewUpToDate
-  ) {
+  if (!hasOldVotes && !hasOldGuestVotes && hasNewTables && hasCoveringIndexes && !needsRecIdxUpdate && !needsReportIdxUpdate && viewUpToDate) {
     return { changed: false, backup: null }
   }
 
@@ -154,76 +84,40 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
     db.exec('BEGIN IMMEDIATE')
     inTransaction = true
 
-    db.exec(DDL)
+    db.exec(extractInitStatements(VOTE_DDL_NAMES).join('\n'))
     db.exec('DROP VIEW IF EXISTS shop_stats')
 
-    const publishedCount = db.prepare(`
-      SELECT COUNT(*) AS count FROM recommendations
-      WHERE shop_id = ? AND status = 'published'
-    `)
-    const solePublished = db.prepare(`
-      SELECT id FROM recommendations
-      WHERE shop_id = ? AND status = 'published'
-    `)
+    const publishedCount = db.prepare("SELECT COUNT(*) AS count FROM recommendations WHERE shop_id = ? AND status = 'published'")
+    const solePublished = db.prepare("SELECT id FROM recommendations WHERE shop_id = ? AND status = 'published'")
 
     if (hasOldVotes) {
-      const oldColumns = new Set(db.prepare('PRAGMA table_info(votes)').all().map((column) => column.name))
-      const valueExpr = oldColumns.has('value') ? 'value' : '1'
-      const recommendationExpr = oldColumns.has('recommendation_id') ? 'recommendation_id' : 'NULL'
-      const createdExpr = oldColumns.has('created_at') ? 'created_at' : 'NULL'
+      const cols = new Set(db.prepare('PRAGMA table_info(votes)').all().map((c) => c.name))
       const oldVotes = db.prepare(`
-        SELECT user_id, shop_id, ${valueExpr} AS value,
-               ${recommendationExpr} AS recommendation_id,
-               ${createdExpr} AS created_at
-        FROM votes
-        ORDER BY user_id ASC, shop_id ASC
+        SELECT user_id, shop_id, ${cols.has('value') ? 'value' : '1'} AS value,
+               ${cols.has('recommendation_id') ? 'recommendation_id' : 'NULL'} AS recommendation_id,
+               ${cols.has('created_at') ? 'created_at' : 'NULL'} AS created_at
+        FROM votes ORDER BY user_id ASC, shop_id ASC
       `).all()
-
-      const insertRecommendationVote = db.prepare(`
-        INSERT OR IGNORE INTO recommendation_votes(user_id, recommendation_id, value, created_at)
-        VALUES (?, ?, ?, ?)
-      `)
-      const insertLegacyVote = db.prepare(`
-        INSERT OR IGNORE INTO legacy_shop_votes(user_id, shop_id, value, created_at)
-        VALUES (?, ?, ?, ?)
-      `)
-      const recommendationById = db.prepare('SELECT id FROM recommendations WHERE id = ?')
+      const insertRecVote = db.prepare('INSERT OR IGNORE INTO recommendation_votes(user_id, recommendation_id, value, created_at) VALUES (?, ?, ?, ?)')
+      const insertLegacy = db.prepare('INSERT OR IGNORE INTO legacy_shop_votes(user_id, shop_id, value, created_at) VALUES (?, ?, ?, ?)')
+      const recById = db.prepare('SELECT id FROM recommendations WHERE id = ?')
 
       for (const row of oldVotes) {
         const value = Number(row.value) === -1 ? -1 : 1
         const createdAt = row.created_at || new Date().toISOString()
-        const tagged = row.recommendation_id && recommendationById.get(row.recommendation_id)
-        if (tagged) {
-          insertRecommendationVote.run(row.user_id, tagged.id, value, createdAt)
-          continue
-        }
-        const count = publishedCount.get(row.shop_id).count
-        if (count === 1) {
-          const sole = solePublished.get(row.shop_id)
-          insertRecommendationVote.run(row.user_id, sole.id, value, createdAt)
-        } else {
-          insertLegacyVote.run(row.user_id, row.shop_id, value, createdAt)
-        }
+        const tagged = row.recommendation_id && recById.get(row.recommendation_id)
+        if (tagged) insertRecVote.run(row.user_id, tagged.id, value, createdAt)
+        else if (publishedCount.get(row.shop_id).count === 1) insertRecVote.run(row.user_id, solePublished.get(row.shop_id).id, value, createdAt)
+        else insertLegacy.run(row.user_id, row.shop_id, value, createdAt)
       }
       db.exec('DROP TABLE votes')
     }
 
     if (hasOldGuestVotes) {
-      const oldGuestVotes = db.prepare(`
-        SELECT guest_hash, shop_id, value, created_at
-        FROM guest_votes
-        ORDER BY guest_hash ASC, shop_id ASC
-      `).all()
-      const insertGuestRecVote = db.prepare(`
-        INSERT OR IGNORE INTO guest_recommendation_votes(guest_hash, recommendation_id, value, created_at)
-        VALUES (?, ?, ?, ?)
-      `)
-      for (const row of oldGuestVotes) {
-        const value = Number(row.value) === -1 ? -1 : 1
-        const createdAt = row.created_at || new Date().toISOString()
+      const insertGuest = db.prepare('INSERT OR IGNORE INTO guest_recommendation_votes(guest_hash, recommendation_id, value, created_at) VALUES (?, ?, ?, ?)')
+      for (const row of db.prepare('SELECT guest_hash, shop_id, value, created_at FROM guest_votes ORDER BY guest_hash ASC, shop_id ASC').all()) {
         if (publishedCount.get(row.shop_id).count === 1) {
-          const sole = solePublished.get(row.shop_id)
-          insertGuestRecVote.run(row.guest_hash, sole.id, value, createdAt)
+          insertGuest.run(row.guest_hash, solePublished.get(row.shop_id).id, Number(row.value) === -1 ? -1 : 1, row.created_at || new Date().toISOString())
         }
       }
       db.exec('DROP TABLE guest_votes')
@@ -231,17 +125,11 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
 
     if (needsRecIdxUpdate) {
       db.exec('DROP INDEX IF EXISTS ux_recommendations_sheet_row')
-      db.exec(`
-        CREATE UNIQUE INDEX ux_recommendations_sheet_row
-          ON recommendations(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published'
-      `)
+      db.exec(extractInitStatements(['ux_recommendations_sheet_row']).join('\n'))
     }
     if (needsReportIdxUpdate) {
       db.exec('DROP INDEX IF EXISTS ux_reports_sheet_row')
-      db.exec(`
-        CREATE UNIQUE INDEX ux_reports_sheet_row
-          ON reports(source_tab, source_row) WHERE origin = 'sheet' AND status = 'published'
-      `)
+      db.exec(extractInitStatements(['ux_reports_sheet_row']).join('\n'))
     }
 
     db.exec(extractShopStatsViewDefinition())
@@ -251,9 +139,7 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
     const integrity = db.prepare('PRAGMA integrity_check').get()?.integrity_check
     if (integrity !== 'ok') throw new Error(`迁移后完整性检查失败：${integrity}`)
   } catch (error) {
-    if (inTransaction) {
-      try { db.exec('ROLLBACK') } catch { /* no active transaction */ }
-    }
+    if (inTransaction) { try { db.exec('ROLLBACK') } catch { /* ignore */ } }
     throw error
   } finally {
     db.close()
@@ -264,14 +150,7 @@ export function migrateVotes({ dbPath = process.env.SZMS_DB_PATH ?? DEFAULT_DB, 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
   try {
-    const argv = process.argv.slice(2)
-    const flagDb = parseFlag(argv, '--db', undefined)
-    const positionalDb = argv.find((token) => !token.startsWith('--'))
-    const dbPath = flagDb ?? positionalDb ?? process.env.SZMS_DB_PATH ?? DEFAULT_DB
-    const result = migrateVotes({
-      dbPath,
-      backup: !hasFlag(argv, '--no-backup'),
-    })
+    const result = migrateVotes(parseMigrationCliArgs(process.argv.slice(2)))
     console.log(result.changed ? `推荐级投票与互动表迁移完成；备份：${result.backup ?? '已跳过'}` : '投票与互动表已是最新结构，无需迁移')
   } catch (error) {
     console.error(error?.message ?? error)

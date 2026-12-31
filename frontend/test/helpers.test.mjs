@@ -283,3 +283,119 @@ test('Cloudflare static asset config matches backend CSP verbatim and excludes n
   const rollSource = readFileSync(fileURLToPath(new URL('../src/components/countRoll.js', import.meta.url)), 'utf8')
   assert.match(rollSource, /translateY\(\$\{-\(target \* 5\)\}%\)/)
 })
+
+test('frontend api.js SWR cache seeds from /api/bootstrap, deduplicates in-flight GETs, keeps private endpoints no-store, and invalidates on POST', async () => {
+  const { api } = await import('../src/api.js')
+  api.clearCache()
+
+  const calls = []
+  const origFetch = globalThis.fetch
+  let resolveSlowItems
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method ?? 'GET', cache: init.cache })
+      if (url === '/api/bootstrap') {
+        return new Response(JSON.stringify({
+          meta: { totals: { items: 275 } },
+          stats: { totals: { places: 275 } },
+          tips: { tips: [{ id: 't1' }], total: 1 },
+          warnings: { groups: [], totalReports: 0, totalGroups: 0 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url === '/api/items?q=%E6%BD%AE%E6%B1%95') {
+        return new Promise((resolve) => {
+          resolveSlowItems = () => resolve(new Response(JSON.stringify({ items: [{ id: 's1' }], total: 1 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }))
+        })
+      }
+      if (url === '/api/auth/me') {
+        return new Response(JSON.stringify({ user: null }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url === '/api/random') {
+        return new Response(JSON.stringify({ item: { id: 'r1' } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url === '/api/shops/s1/checkin') {
+        return new Response(JSON.stringify({ shopId: 's1', checkedIn: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url === '/api/meta') {
+        return new Response(JSON.stringify({ totals: { items: 276 } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+
+    // 1) bootstrap makes 1 request and seeds meta/stats/tips/warnings -> 0 extra fetches!
+    const boot = await api.bootstrap()
+    assert.equal(boot.meta.totals.items, 275)
+    assert.equal(calls.length, 1)
+    assert.notEqual(calls[0].cache, 'no-store')
+
+    const [m, s, t, w] = await Promise.all([api.meta(), api.stats(), api.tips(), api.warnings('')])
+    assert.equal(m.totals.items, 275)
+    assert.equal(s.totals.places, 275)
+    assert.equal(t.total, 1)
+    assert.equal(w.totalGroups, 0)
+    assert.equal(calls.length, 1, 'bootstrap must pre-warm meta/stats/tips/warnings with 0 extra fetches')
+
+    // 2) Concurrent identical GETs deduplicate into 1 fetch; aborting caller A does not abort caller B.
+    const acA = new AbortController()
+    const pA = api.items({ q: '潮汕' }, { signal: acA.signal })
+    const pB = api.items({ q: '潮汕' })
+    assert.equal(calls.length, 2)
+    acA.abort()
+    await assert.rejects(pA, (err) => err?.name === 'AbortError')
+    resolveSlowItems()
+    const resB = await pB
+    assert.equal(resB.total, 1)
+
+    // 3) Private & random endpoints strictly keep cache: 'no-store' and never cache.
+    await api.me()
+    await api.me()
+    await api.randomItem({})
+    await api.randomItem({})
+    const privateCalls = calls.slice(2)
+    assert.equal(privateCalls.length, 4)
+    assert.ok(privateCalls.every((c) => c.cache === 'no-store'))
+
+    // 4) POST write immediately invalidates read cache and forces cache: 'no-cache' revalidation afterwards.
+    await api.checkinShop('s1')
+    const metaAfterWrite = await api.meta()
+    assert.equal(metaAfterWrite.totals.items, 276)
+    assert.equal(calls.at(-1).url, '/api/meta')
+    assert.equal(calls.at(-1).cache, 'no-cache')
+
+    // 5) suggest & adminTriggerSync preserve limit/body and handle AbortSignal properly.
+    const acSuggest = new AbortController()
+    const acSync = new AbortController()
+    const suggestLog = []
+    const origForSig = globalThis.fetch
+    globalThis.fetch = async (url, init = {}) => {
+      suggestLog.push({ url, method: init.method ?? 'GET', body: init.body, signal: init.signal })
+      if (url.startsWith('/api/suggest')) {
+        return new Promise(() => {})
+      }
+      return new Response(JSON.stringify({ status: 'unchanged' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    try {
+      const suggestPending = api.suggest('潮汕', 6, { signal: acSuggest.signal })
+      acSuggest.abort()
+      await assert.rejects(suggestPending, (err) => err?.name === 'AbortError')
+      await api.adminTriggerSync({}, { signal: acSync.signal })
+      assert.equal(suggestLog[0].url, '/api/suggest?q=%E6%BD%AE%E6%B1%95&limit=6')
+      assert.equal(suggestLog[1].url, '/api/admin/sync')
+      assert.equal(suggestLog[1].method, 'POST')
+      assert.equal(suggestLog[1].body, '{}')
+      assert.equal(suggestLog[1].signal, acSync.signal)
+    } finally {
+      globalThis.fetch = origForSig
+    }
+  } finally {
+    globalThis.fetch = origFetch
+    api.clearCache()
+  }
+})
+

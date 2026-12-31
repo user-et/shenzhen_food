@@ -472,3 +472,156 @@ test('serves SPA shell, ETag/304 static caching, blocks Cloudflare control files
   })
   assert.equal(protoRelStatus, 400)
 })
+
+test('bootstrap matches 4 endpoints verbatim, public APIs emit ETag/304 + br/gzip, and catalog-cache equals SQL repository across all queries', async () => {
+  const { brotliDecompressSync, gunzipSync } = await import('node:zlib')
+  const { createRepository } = await import('../src/repository.mjs')
+  const { createNodeSqliteAdapter } = await import('../src/node-sqlite-adapter.mjs')
+  const { createAsyncRepository } = await import('../src/repository-core.mjs')
+
+  // 1) /api/bootstrap matches /api/meta + /api/stats + /api/tips + /api/warnings verbatim.
+  const [boot, meta, stats, tips, warnings] = await Promise.all([
+    get('/api/bootstrap'),
+    get('/api/meta'),
+    get('/api/stats'),
+    get('/api/tips'),
+    get('/api/warnings'),
+  ])
+  assert.equal(boot.response.status, 200)
+  assert.deepEqual(boot.body, {
+    meta: meta.body,
+    stats: stats.body,
+    tips: tips.body,
+    warnings: warnings.body,
+  })
+
+  // 2) Anonymous public APIs emit ETag, Vary, Cache-Control and support 304 Not Modified.
+  for (const path of ['/api/bootstrap', '/api/meta', '/api/stats', '/api/items', `/api/items/${encodeURIComponent(ANCHOR.oldRecId)}`, `/api/suggest?q=${encodeURIComponent(ANCHOR.shopQuery)}`, '/api/warnings', '/api/tips', '/api/shop-options']) {
+    const first = await fetch(`${baseUrl}${path}`)
+    assert.equal(first.status, 200, `${path} status`)
+    const etag = first.headers.get('etag')
+    assert.ok(etag, `${path} must return ETag`)
+    assert.match(first.headers.get('cache-control') ?? '', /public/i)
+    assert.match(first.headers.get('vary') ?? '', /Cookie/i)
+    const reval = await fetch(`${baseUrl}${path}`, { headers: { 'If-None-Match': etag } })
+    assert.equal(reval.status, 304, `${path} must return 304 on matching If-None-Match`)
+    assert.equal((await reval.arrayBuffer()).byteLength, 0)
+  }
+
+  // 3) Brotli and gzip compression work cleanly on Node HTTP for both API JSON and static assets.
+  const rawHttpGet = (path, headers = {}) => new Promise((resolveReq, rejectReq) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }))
+    })
+    req.on('error', rejectReq)
+    req.end()
+  })
+
+  const plainBoot = await rawHttpGet('/api/bootstrap')
+  const brBoot = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'br, gzip' })
+  const gzBoot = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'gzip' })
+  assert.equal(brBoot.status, 200)
+  assert.equal(brBoot.headers['content-encoding'], 'br')
+  assert.ok(brBoot.body.byteLength < plainBoot.body.byteLength)
+  assert.deepEqual(JSON.parse(brotliDecompressSync(brBoot.body).toString('utf8')), boot.body)
+  assert.equal(gzBoot.status, 200)
+  assert.equal(gzBoot.headers['content-encoding'], 'gzip')
+  assert.deepEqual(JSON.parse(gunzipSync(gzBoot.body).toString('utf8')), boot.body)
+
+  // Strict Accept-Encoding token boundary checks: 'brotli' != 'br', 'br;foo=1;q=0' disables br.
+  const fakeBrotli = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'brotli' })
+  assert.equal(fakeBrotli.status, 200)
+  assert.equal(fakeBrotli.headers['content-encoding'], undefined)
+  const brDisabled = await rawHttpGet('/api/bootstrap', { 'Accept-Encoding': 'br;foo=1;q=0, gzip;q=0.8' })
+  assert.equal(brDisabled.status, 200)
+  assert.equal(brDisabled.headers['content-encoding'], 'gzip')
+
+  const brIndex = await rawHttpGet('/', { 'Accept-Encoding': 'br' })
+  assert.equal(brIndex.status, 200)
+  assert.equal(brIndex.headers['content-encoding'], 'br')
+  assert.match(brotliDecompressSync(brIndex.body).toString('utf8'), /深圳焚诀/)
+
+  // 4) Full equivalence between createRepository(dbPath) wrapper, createAsyncRepository(adapter),
+  //    and direct SQLite ground-truth queries against shop_stats / shops / recommendations / reports / tips.
+  const { DatabaseSync } = await import('node:sqlite')
+  const testDbPath = join(tmpDir, 'test.sqlite')
+  const wrappedRepo = createRepository(testDbPath)
+  const adapter = createNodeSqliteAdapter(testDbPath, { readOnly: true })
+  const asyncRepo = createAsyncRepository(adapter)
+  const rawDb = new DatabaseSync(testDbPath, { readOnly: true })
+  try {
+    assert.ok(wrappedRepo.db, 'createRepository wrapper exposes db handle')
+    assert.deepEqual(await asyncRepo.getMeta(), await wrappedRepo.getMeta())
+    assert.deepEqual(await asyncRepo.getStats(), await wrappedRepo.getStats())
+    assert.deepEqual(await asyncRepo.listTips(), await wrappedRepo.listTips())
+    assert.deepEqual(await asyncRepo.listWarnings(''), await wrappedRepo.listWarnings(''))
+    assert.deepEqual(await asyncRepo.listWarnings(ANCHOR.warnedQuery), await wrappedRepo.listWarnings(ANCHOR.warnedQuery))
+    assert.deepEqual(await asyncRepo.listShopOptions(), await wrappedRepo.listShopOptions())
+
+    // Cross-check catalog-cache aggregates directly against SQLite `shop_stats` view & tables.
+    const sqlTotals = rawDb.prepare(`
+      SELECT
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN 1 ELSE 0 END) AS places,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS shops,
+        SUM(CASE WHEN status = 'active' AND recommendation_count = 0 AND report_count > 0 THEN 1 ELSE 0 END) AS black_only,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN recommendation_count ELSE 0 END) AS recs,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN source_like_count + site_like_count ELSE 0 END) AS likes,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN praise_count ELSE 0 END) AS praise,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN criticism_count ELSE 0 END) AS criticism,
+        SUM(CASE WHEN status = 'active' AND recommendation_count > 0 THEN checkin_count ELSE 0 END) AS checkins
+      FROM shop_stats
+    `).get()
+    const statsRes = await asyncRepo.getStats()
+    assert.equal(statsRes.totals.places, sqlTotals.places)
+    assert.equal(statsRes.totals.shops, sqlTotals.shops)
+    assert.equal(statsRes.totals.blackOnlyShops, sqlTotals.black_only)
+    assert.equal(statsRes.totals.recommendations, sqlTotals.recs)
+    assert.equal(statsRes.totals.likes, sqlTotals.likes)
+    assert.equal(statsRes.totals.praise, sqlTotals.praise)
+    assert.equal(statsRes.totals.criticism, sqlTotals.criticism)
+    assert.equal(statsRes.totals.checkins, sqlTotals.checkins)
+
+    const sqlSortOrder = {
+      default: 's.sort_order ASC, s.id ASC',
+      likes: '(st.source_like_count + st.site_like_count) DESC, st.praise_count DESC, st.feedback_count DESC, s.sort_order ASC, s.id ASC',
+      praise: '(st.praise_count + st.source_like_count + st.site_like_count) DESC, st.praise_count DESC, st.feedback_count DESC, s.sort_order ASC, s.id ASC',
+      feedback: 'st.feedback_count DESC, (st.source_like_count + st.site_like_count) DESC, s.sort_order ASC, s.id ASC',
+      criticism: '(st.criticism_count + st.site_dislike_count) DESC, (st.source_like_count + st.site_like_count) DESC, s.sort_order ASC, s.id ASC',
+      name: 's.name COLLATE NOCASE ASC, s.sort_order ASC, s.id ASC',
+    }
+    for (const [sort, orderSql] of Object.entries(sqlSortOrder)) {
+      const expectedIds = rawDb.prepare(`
+        SELECT s.id FROM shops s JOIN shop_stats st ON st.shop_id = s.id
+        WHERE s.status = 'active' AND st.recommendation_count > 0
+        ORDER BY ${orderSql} LIMIT 24
+      `).all().map((row) => row.id)
+      const actual = await asyncRepo.listItems({ sort, page: 1, pageSize: 24 })
+      assert.deepEqual(actual.items.map((item) => item.id), expectedIds, `listItems sort=${sort} must match direct SQL order`)
+      assert.deepEqual(actual, await wrappedRepo.listItems({ sort, page: 1, pageSize: 24 }))
+    }
+
+    assert.deepEqual(
+      await asyncRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
+      await wrappedRepo.listItems({ q: ANCHOR.shopQuery, page: 1, pageSize: 12 }),
+    )
+    assert.deepEqual(
+      await asyncRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
+      await wrappedRepo.listItems({ category: 'food', district: ANCHOR.singleDistrict, page: 1, pageSize: 12 }),
+    )
+    assert.deepEqual(
+      await asyncRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
+      await wrappedRepo.listItems({ recommender: ANCHOR.oldRecRecommender }),
+    )
+    assert.deepEqual(await asyncRepo.getItem(ANCHOR.oldRecId), await wrappedRepo.getItem(ANCHOR.oldRecId))
+    assert.deepEqual(await asyncRepo.getItem(ANCHOR.brandMergedId), await wrappedRepo.getItem(ANCHOR.brandMergedId))
+    assert.deepEqual(await asyncRepo.suggest(ANCHOR.shopQuery, 6), await wrappedRepo.suggest(ANCHOR.shopQuery, 6))
+    assert.deepEqual(await asyncRepo.suggest(ANCHOR.multiDishOne, 6), await wrappedRepo.suggest(ANCHOR.multiDishOne, 6))
+  } finally {
+    rawDb.close()
+    wrappedRepo.close()
+    asyncRepo.close()
+  }
+})
+

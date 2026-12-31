@@ -1191,3 +1191,154 @@ test('P1-4 startup schema validation rejects unmigrated old VPS DB with actionab
     rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('Cloudflare Edge Cache serves anonymous public APIs with 0 D1 SQL, isolates cookies as private/no-store, purges on write, and syncs across isolates via catalog_version', async () => {
+  const { createCatalogStore } = await import('../src/catalog-cache.mjs')
+  const { sqliteDb, d1 } = createSeededD1Fixture()
+  const edgeStore = new Map()
+  const mockEdgeCache = {
+    async match(req) {
+      const key = typeof req === 'string' ? req : req.url
+      const hit = edgeStore.get(key)
+      if (!hit) return undefined
+      return new Response(hit.body.slice(0), { status: hit.status, headers: new Headers(hit.headers) })
+    },
+    async put(req, res) {
+      const key = typeof req === 'string' ? req : req.url
+      const body = new Uint8Array(await res.clone().arrayBuffer())
+      edgeStore.set(key, { status: res.status, headers: [...res.headers.entries()], body })
+    },
+    async delete(req) {
+      const key = typeof req === 'string' ? req : req.url
+      return edgeStore.delete(key)
+    },
+  }
+
+  const prevCaches = globalThis.caches
+  globalThis.caches = { default: mockEdgeCache }
+  try {
+    const adapter = createD1Adapter(d1)
+    const community = createAsyncCommunityStore(adapter)
+    const member = await community.createUserWithCode({ displayName: 'CF缓存测试', role: 'member' })
+    const guestSecret = 'cf-edge-cache-test-secret-key'
+    const env = { DB: d1, SZMS_GUEST_SECRET: guestSecret }
+
+    // 1) Cold anonymous GET /api/bootstrap populates caches.default with public cache-control + ETag.
+    d1.resetQueryCount()
+    const ctx1 = makeCtx()
+    const boot1 = await worker.fetch(new Request('https://szms.example/api/bootstrap'), env, ctx1)
+    await ctx1.flush()
+    assert.equal(boot1.status, 200)
+    const etag1 = boot1.headers.get('etag')
+    assert.ok(etag1)
+    assert.equal(boot1.headers.get('cache-control'), 'public, max-age=15, s-maxage=60, stale-while-revalidate=300')
+    assert.match(boot1.headers.get('vary') ?? '', /Cookie/i)
+    assert.ok(d1.getReadCount() > 0)
+    const bootBody1 = await boot1.json()
+    assert.ok(bootBody1.meta && bootBody1.stats && bootBody1.tips && bootBody1.warnings)
+
+    // 2) Second anonymous GET /api/bootstrap hits caches.default -> STRICTLY 0 D1 SQL queries!
+    d1.resetQueryCount()
+    const boot2 = await worker.fetch(new Request('https://szms.example/api/bootstrap'), env, makeCtx())
+    assert.equal(boot2.status, 200)
+    assert.equal(d1.getQueryCount(), 0, 'Edge Cache HIT must execute 0 D1 queries')
+    assert.deepEqual(await boot2.json(), bootBody1)
+
+    // 3) Matching If-None-Match on Edge Cache HIT -> 304 Not Modified with 0 D1 SQL!
+    d1.resetQueryCount()
+    const boot304 = await worker.fetch(
+      new Request('https://szms.example/api/bootstrap', { headers: { 'if-none-match': etag1 } }),
+      env,
+      makeCtx(),
+    )
+    assert.equal(boot304.status, 304)
+    assert.equal(d1.getQueryCount(), 0)
+
+    // 4) Log in member & warm /api/items/:id in caches.default for anonymous first.
+    const loginRes = await worker.fetch(new Request('https://szms.example/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-szms-csrf': '1', origin: 'https://szms.example' },
+      body: JSON.stringify({ code: member.inviteCode }),
+    }), env, makeCtx())
+    const memberCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]
+
+    const firstRec = sqliteDb.prepare("SELECT id, shop_id FROM recommendations WHERE status = 'published' LIMIT 1").get()
+    const detailUrl = `https://szms.example/api/items/${encodeURIComponent(firstRec.shop_id)}`
+    const ctxWarm = makeCtx()
+    const anonWarm = await worker.fetch(new Request(detailUrl), env, ctxWarm)
+    await ctxWarm.flush()
+    assert.equal(anonWarm.status, 200)
+    const detailEtagBefore = anonWarm.headers.get('etag')
+
+    // Simulate Isolate B holding a separate in-memory catalogStore warmed BEFORE the write!
+    const isolateBStore = createCatalogStore()
+    const isoBPre = await handleCloudflareRequest(new Request(detailUrl), env, makeCtx(), {
+      edgeCache: null,
+      catalogStore: isolateBStore,
+    })
+    assert.equal((await isoBPre.json()).recommendations.find((r) => r.id === firstRec.id).siteLikes, 0)
+
+    // 5) Member votes 1 -> atomically bumps catalog_version, purges caches.default, invalidates Isolate A!
+    const voteCtx = makeCtx()
+    const voteRes = await worker.fetch(new Request(`https://szms.example/api/recommendations/${encodeURIComponent(firstRec.id)}/vote`, {
+      method: 'POST',
+      headers: {
+        cookie: memberCookie,
+        'content-type': 'application/json',
+        'x-szms-csrf': '1',
+        origin: 'https://szms.example',
+      },
+      body: JSON.stringify({ value: 1 }),
+    }), env, voteCtx)
+    await voteCtx.flush()
+    assert.equal(voteRes.status, 200)
+    assert.equal(edgeStore.has('https://szms.example/api/bootstrap'), false, 'Edge Cache must purge /api/bootstrap on vote')
+    assert.equal(edgeStore.has(detailUrl), false, 'Edge Cache must purge affected /api/items/:id on vote')
+
+    // 6) Member personalized GET bypasses Edge Cache, returns private/no-store + myVote=1, and NEVER pollutes Edge Cache!
+    const memberDetail = await worker.fetch(new Request(detailUrl, { headers: { cookie: memberCookie } }), env, makeCtx())
+    assert.equal(memberDetail.status, 200)
+    assert.equal(memberDetail.headers.get('cache-control'), 'private, no-store')
+    assert.equal(edgeStore.has(detailUrl), false, 'Cookie-bearing response must NEVER be stored in Edge Cache')
+    const memberDetailBody = await memberDetail.json()
+    assert.equal(memberDetailBody.recommendations.find((r) => r.id === firstRec.id).myVote, 1)
+    assert.equal(memberDetailBody.recommendations.find((r) => r.id === firstRec.id).siteLikes, 1)
+
+    // 7) Anonymous GET immediately sees siteLikes=1 with myVote=0 and a new ETag!
+    const anonAfter = await worker.fetch(new Request(detailUrl, { headers: { 'if-none-match': detailEtagBefore } }), env, makeCtx())
+    assert.equal(anonAfter.status, 200)
+    assert.notEqual(anonAfter.headers.get('etag'), detailEtagBefore)
+    const anonAfterBody = await anonAfter.json()
+    assert.equal(anonAfterBody.recommendations.find((r) => r.id === firstRec.id).myVote, 0)
+    assert.equal(anonAfterBody.recommendations.find((r) => r.id === firstRec.id).siteLikes, 1)
+
+    // 8) Multi-isolate consistency: Isolate B (whose local store was NOT invalidated in-process) detects catalog_version bump in D1!
+    const isoBPost = await handleCloudflareRequest(new Request(detailUrl), env, makeCtx(), {
+      edgeCache: null,
+      catalogStore: isolateBStore,
+    })
+    assert.equal((await isoBPost.json()).recommendations.find((r) => r.id === firstRec.id).siteLikes, 1)
+
+    // 9) External D1 sync (e.g. GitHub Actions / wrangler d1 execute) updating ONLY source_content_hash
+    //    must immediately invalidate warm Worker isolate without waiting for any community write!
+    sqliteDb.prepare(`
+      INSERT INTO tips(id, source_row, method, name, icon, example, description, raw)
+      VALUES ('tip-gh-actions-sync', 998, '测试', '外部D1同步立即可见', '', '', 'GH Actions 同步校验', 'null')
+    `).run()
+    sqliteDb.prepare("INSERT INTO app_meta(key, value) VALUES ('source_content_hash', 'external-gh-actions-hash-v2') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+
+    const isoBExternalTips = await handleCloudflareRequest(new Request('https://szms.example/api/tips'), env, makeCtx(), {
+      edgeCache: null,
+      catalogStore: isolateBStore,
+    })
+    const isoBExternalBody = await isoBExternalTips.json()
+    assert.ok(
+      isoBExternalBody.tips.some((t) => t.id === 'tip-gh-actions-sync'),
+      'warm D1 isolate must immediately refresh when external sync updates source_content_hash',
+    )
+  } finally {
+    globalThis.caches = prevCaches
+    sqliteDb.close()
+  }
+})
+
