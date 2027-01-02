@@ -75,6 +75,20 @@ const UPDATE_WECHAT_IDENTITY_SQL = `
     updated_at = ?
   WHERE id = ?
 `
+const INSERT_HEYBOX_IDENTITY_SQL = `
+  INSERT INTO auth_identities(
+    id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url,
+    created_at, updated_at, last_login_at
+  ) VALUES (?, ?, 'heybox', 'miniapp', ?, ?, NULL, ?, ?, ?, ?, ?)
+`
+const UPDATE_HEYBOX_IDENTITY_SQL = `
+  UPDATE auth_identities SET
+    nickname = COALESCE(?, nickname),
+    avatar_url = COALESCE(?, avatar_url),
+    last_login_at = ?,
+    updated_at = ?
+  WHERE id = ?
+`
 const INSERT_APPROVED_REC_SQL = `
   INSERT INTO recommendations(
     id, shop_id, origin, user_id, recommender_name, source_tab, source_row,
@@ -130,6 +144,31 @@ function wechatUpdateStmt(identityId, identity, now) {
   ])
 }
 
+function parseHeyboxIdentityInput({ appId, appUserId, nickname, avatarUrl }) {
+  const cleanAppId = cleanText(appId, 120)
+  const cleanAppUserId = cleanText(appUserId, 120)
+  if (!cleanAppId || !cleanAppUserId) throwFail(400, 'invalid_identity', '小黑盒身份信息不完整')
+  return {
+    appId: cleanAppId,
+    appUserId: cleanAppUserId,
+    nickname: cleanText(nickname, 80),
+    avatarUrl: cleanText(avatarUrl, 500),
+  }
+}
+
+function heyboxInsertStmt(userId, identity, now) {
+  return runStmt(INSERT_HEYBOX_IDENTITY_SQL, [
+    newId('heybox'), userId, identity.appId, identity.appUserId,
+    identity.nickname, identity.avatarUrl, now, now, now,
+  ])
+}
+
+function heyboxUpdateStmt(identityId, identity, now) {
+  return runStmt(UPDATE_HEYBOX_IDENTITY_SQL, [
+    identity.nickname, identity.avatarUrl, now, now, identityId,
+  ])
+}
+
 function approvedRecInsertStmt({ recommendationId, shopId, shopAddress, submitter, rec, now, submissionId }) {
   return runStmt(INSERT_APPROVED_REC_SQL, [
     recommendationId, shopId, submitter.id, submitter.display_name,
@@ -170,14 +209,15 @@ export function createAsyncCommunityStore(adapter) {
   }
 
   async function buildSessionUser(row) {
-    const [channelsBatch, codesBatch] = await adapter.batch([
-      allStmt("SELECT channel FROM auth_identities WHERE user_id = ? AND provider = 'wechat' ORDER BY channel", [row.id]),
+    const [identitiesBatch, codesBatch] = await adapter.batch([
+      allStmt('SELECT provider, channel FROM auth_identities WHERE user_id = ? ORDER BY provider, channel', [row.id]),
       allStmt('SELECT expires_at FROM invite_codes WHERE user_id = ? AND revoked_at IS NULL', [row.id]),
     ])
     const nowMs = Date.now()
     return {
       ...publicUser(row),
-      wechatChannels: channelsBatch.results.map((r) => r.channel),
+      wechatChannels: identitiesBatch.results.filter((r) => r.provider === 'wechat').map((r) => r.channel),
+      heyboxBound: identitiesBatch.results.some((r) => r.provider === 'heybox'),
       hasLoginCode: codesBatch.results.some((r) => isNotExpired(r.expires_at, nowMs)),
     }
   }
@@ -874,7 +914,10 @@ export function createAsyncCommunityStore(adapter) {
       const invite = await activeInviteById(inviteId)
       if (!invite) throwFail(401, 'invalid_invite', '邀请码无效或已失效')
       if (invite.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
-      const bound = await adapter.first('SELECT id FROM auth_identities WHERE user_id = ? LIMIT 1', [invite.user_id])
+      const bound = await adapter.first(
+        "SELECT id FROM auth_identities WHERE user_id = ? AND provider = 'wechat' LIMIT 1",
+        [invite.user_id],
+      )
       if (bound) throwFail(409, 'wechat_already_bound', '该账号已绑定微信；请先用登录码登录后再绑定')
       statements.push(
         wechatInsertStmt(invite.user_id, identity, now),
@@ -929,6 +972,107 @@ export function createAsyncCommunityStore(adapter) {
     if (sameChannel) throwFail(409, 'wechat_already_bound', '该账号已绑定此微信登录通道')
 
     const ins = wechatInsertStmt(userId, identity, now)
+    await adapter.run(ins.sql, ins.params)
+    return buildSessionUser(activeUser)
+  }
+
+  // -------------------------------------------------------------------------
+  // Xiaoheihe (@heybox/hb-sdk) miniapp OAuth
+  // -------------------------------------------------------------------------
+
+  async function loginWithHeybox(input) {
+    const identity = parseHeyboxIdentityInput(input)
+    const cleanInviteCode = typeof input.inviteCode === 'string' ? input.inviteCode.trim() : ''
+    const now = nowIso()
+
+    const exact = await adapter.first(`
+      SELECT ai.id AS identity_id, u.id, u.display_name, u.role, u.status
+      FROM auth_identities ai
+      JOIN users u ON u.id = ai.user_id
+      WHERE ai.provider = 'heybox' AND ai.app_id = ? AND ai.openid = ?
+      LIMIT 1
+    `, [identity.appId, identity.appUserId])
+
+    const token = newSessionToken()
+    const tokenHash = await sha256Hex(token)
+    const expiresAt = sessionExpiryIso()
+    let user = null
+    let boundAccount = false
+    let autoCreated = false
+    const statements = []
+
+    if (exact) {
+      if (exact.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
+      if (cleanInviteCode) {
+        const invite = await findActiveInvite('code_hash', await sha256Hex(cleanInviteCode))
+        if (!invite) throwFail(401, 'invalid_invite', '邀请码无效或已失效')
+        if (invite.user_id !== exact.id) {
+          throwFail(409, 'heybox_account_in_use', '这个小黑盒账号已绑定其他用户')
+        }
+      }
+      statements.push(heyboxUpdateStmt(exact.identity_id, identity, now))
+      user = exact
+    } else if (cleanInviteCode) {
+      const invite = await findActiveInvite('code_hash', await sha256Hex(cleanInviteCode))
+      if (!invite) throwFail(401, 'invalid_invite', '邀请码无效或已失效')
+      if (invite.status !== 'active') throwFail(403, 'account_inactive', '账号已停用')
+      const bound = await adapter.first(
+        "SELECT id FROM auth_identities WHERE user_id = ? AND (provider = 'heybox' OR channel = 'miniapp') LIMIT 1",
+        [invite.user_id],
+      )
+      if (bound) throwFail(409, 'heybox_already_bound', '该账号已绑定其他小黑盒账号')
+      statements.push(
+        heyboxInsertStmt(invite.user_id, identity, now),
+        runStmt('UPDATE invite_codes SET last_used_at = ? WHERE id = ?', [now, invite.invite_id]),
+      )
+      user = { id: invite.user_id, display_name: invite.display_name, role: invite.role, status: invite.status }
+      boundAccount = true
+    } else {
+      const userId = newId('user')
+      const displayName = identity.nickname || '小黑盒食客'
+      statements.push(
+        runStmt(INSERT_USER_SQL, [userId, displayName, 'member', now, now]),
+        heyboxInsertStmt(userId, identity, now),
+      )
+      user = { id: userId, display_name: displayName, role: 'member', status: 'active' }
+      autoCreated = true
+    }
+
+    statements.push(runStmt(INSERT_SESSION_SQL, [newId('session'), tokenHash, user.id, now, expiresAt]))
+    await adapter.batch(statements)
+    return {
+      user: await buildSessionUser(user),
+      token,
+      expiresAt,
+      boundAccount,
+      autoCreated,
+    }
+  }
+
+  async function bindHeyboxIdentity(input) {
+    const identity = parseHeyboxIdentityInput(input)
+    const userId = input.userId
+    const activeUser = await requireActiveUser(userId)
+    const now = nowIso()
+
+    const exact = await adapter.first(
+      "SELECT id, user_id FROM auth_identities WHERE provider = 'heybox' AND app_id = ? AND openid = ? LIMIT 1",
+      [identity.appId, identity.appUserId],
+    )
+    if (exact) {
+      if (exact.user_id !== userId) throwFail(409, 'heybox_account_in_use', '这个小黑盒账号已绑定其他用户')
+      const upd = heyboxUpdateStmt(exact.id, identity, now)
+      await adapter.run(upd.sql, upd.params)
+      return buildSessionUser(activeUser)
+    }
+
+    const existingForUser = await adapter.first(
+      "SELECT id FROM auth_identities WHERE user_id = ? AND (provider = 'heybox' OR channel = 'miniapp') LIMIT 1",
+      [userId],
+    )
+    if (existingForUser) throwFail(409, 'heybox_already_bound', '该账号已绑定另一个小黑盒账号')
+
+    const ins = heyboxInsertStmt(userId, identity, now)
     await adapter.run(ins.sql, ins.params)
     return buildSessionUser(activeUser)
   }
@@ -1091,6 +1235,8 @@ export function createAsyncCommunityStore(adapter) {
     consumeOAuthState,
     loginWithWechat,
     bindWechatIdentity,
+    loginWithHeybox,
+    bindHeyboxIdentity,
     rotateLoginCodeForUser,
     updateUserRole,
   }

@@ -7,6 +7,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { migrateWechat } from './migrate-wechat.mjs'
+import { migrateHeybox } from './migrate-heybox.mjs'
 import { migrateReviews } from './migrate-reviews.mjs'
 import { migrateSourceReviews } from './migrate-source-reviews.mjs'
 import { migrateVotes } from './migrate-votes.mjs'
@@ -14,6 +15,7 @@ import { DEFAULT_DB, parseMigrationCliArgs } from './_sqlite.mjs'
 
 const STEPS = [
   ['wechat', migrateWechat],
+  ['heybox', migrateHeybox],
   ['reviews', migrateReviews],
   ['sourceReviews', migrateSourceReviews],
   ['votes', migrateVotes],
@@ -41,7 +43,7 @@ if (invokedDirectly) {
       console.log('数据库所有 v2 结构均已最新，无需迁移')
     } else {
       console.log('数据库一键升级完成：')
-      console.log(`  wechat=${result.steps.wechat} reviews=${result.steps.reviews} sourceReviews=${result.steps.sourceReviews} votes=${result.steps.votes}`)
+      console.log(`  wechat=${result.steps.wechat} heybox=${result.steps.heybox} reviews=${result.steps.reviews} sourceReviews=${result.steps.sourceReviews} votes=${result.steps.votes}`)
       console.log(`  备份：${result.backup ?? '已跳过'}`)
     }
   } catch (error) {

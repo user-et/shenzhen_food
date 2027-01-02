@@ -64,8 +64,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_invite_codes_active_user
 CREATE TABLE IF NOT EXISTS auth_identities (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat')),
-  channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app')),
+  provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat', 'heybox')),
+  channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app', 'miniapp')),
   app_id TEXT NOT NULL,
   openid TEXT NOT NULL,
   unionid TEXT,

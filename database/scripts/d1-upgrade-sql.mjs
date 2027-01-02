@@ -27,10 +27,32 @@ const UPGRADE_DDL_NAMES = [
   'idx_submissions_submitter_status',
 ]
 
+const AUTH_IDENTITY_COLUMNS = 'id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url, created_at, updated_at, last_login_at'
+
+function pushAuthIdentitiesRebuild(push, { ensureTable = true } = {}) {
+  const [authTableDdl, idxUserDdl, idxUnionDdl] = extractInitStatements([
+    'auth_identities',
+    'idx_auth_identities_user',
+    'idx_auth_identities_unionid',
+  ])
+  const newTableDdl = authTableDdl.replace(
+    /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?auth_identities\b/i,
+    'CREATE TABLE auth_identities_new',
+  )
+  if (ensureTable) push(authTableDdl)
+  push('DROP TABLE IF EXISTS auth_identities_new;')
+  push(newTableDdl)
+  push(`INSERT INTO auth_identities_new (${AUTH_IDENTITY_COLUMNS}) SELECT ${AUTH_IDENTITY_COLUMNS} FROM auth_identities;`)
+  push('DROP TABLE auth_identities;')
+  push('ALTER TABLE auth_identities_new RENAME TO auth_identities;')
+  push(idxUserDdl)
+  push(idxUnionDdl)
+}
+
 export function generateD1UpgradeSql(options = {}) {
   const from = options.from ?? 'pre-d038e1e'
-  if (from !== 'pre-d038e1e' && from !== 'upstream-d038e1e') {
-    throw new Error(`不支持的 --from 模式：${from}（仅支持 pre-d038e1e 或 upstream-d038e1e）`)
+  if (from !== 'pre-d038e1e' && from !== 'upstream-d038e1e' && from !== 'pre-heybox') {
+    throw new Error(`不支持的 --from 模式：${from}（仅支持 pre-d038e1e、upstream-d038e1e 或 pre-heybox）`)
   }
 
   const statements = []
@@ -38,33 +60,38 @@ export function generateD1UpgradeSql(options = {}) {
     assertD1StatementSafe(sql.replace(/--[^\r\n]*/g, '').replace(/\s+/g, ' ').trim()),
   )
 
-  for (const ddl of extractInitStatements(UPGRADE_DDL_NAMES)) push(ddl)
+  if (from === 'pre-heybox') {
+    pushAuthIdentitiesRebuild(push, { ensureTable: true })
+  } else {
+    for (const ddl of extractInitStatements(UPGRADE_DDL_NAMES)) push(ddl)
+    pushAuthIdentitiesRebuild(push, { ensureTable: false })
 
-  if (from === 'pre-d038e1e') {
-    push(`INSERT OR IGNORE INTO recommendation_votes (user_id, recommendation_id, value, created_at)
-      SELECT v.user_id, r.id, CASE WHEN v.value = -1 THEN -1 ELSE 1 END, COALESCE(v.created_at, CURRENT_TIMESTAMP)
-      FROM votes v
-      JOIN recommendations r ON r.shop_id = v.shop_id AND r.status = 'published'
-      WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = v.shop_id AND r2.status = 'published') = 1;`)
-    push(`INSERT OR IGNORE INTO legacy_shop_votes (user_id, shop_id, value, created_at)
-      SELECT v.user_id, v.shop_id, CASE WHEN v.value = -1 THEN -1 ELSE 1 END, COALESCE(v.created_at, CURRENT_TIMESTAMP)
-      FROM votes v
-      WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = v.shop_id AND r2.status = 'published') <> 1;`)
-    push(`INSERT OR IGNORE INTO guest_recommendation_votes (guest_hash, recommendation_id, value, created_at)
-      SELECT gv.guest_hash, r.id, CASE WHEN gv.value = -1 THEN -1 ELSE 1 END, COALESCE(gv.created_at, CURRENT_TIMESTAMP)
-      FROM guest_votes gv
-      JOIN recommendations r ON r.shop_id = gv.shop_id AND r.status = 'published'
-      WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = gv.shop_id AND r2.status = 'published') = 1;`)
-    push('DROP TABLE IF EXISTS votes;')
-    push('DROP TABLE IF EXISTS guest_votes;')
+    if (from === 'pre-d038e1e') {
+      push(`INSERT OR IGNORE INTO recommendation_votes (user_id, recommendation_id, value, created_at)
+        SELECT v.user_id, r.id, CASE WHEN v.value = -1 THEN -1 ELSE 1 END, COALESCE(v.created_at, CURRENT_TIMESTAMP)
+        FROM votes v
+        JOIN recommendations r ON r.shop_id = v.shop_id AND r.status = 'published'
+        WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = v.shop_id AND r2.status = 'published') = 1;`)
+      push(`INSERT OR IGNORE INTO legacy_shop_votes (user_id, shop_id, value, created_at)
+        SELECT v.user_id, v.shop_id, CASE WHEN v.value = -1 THEN -1 ELSE 1 END, COALESCE(v.created_at, CURRENT_TIMESTAMP)
+        FROM votes v
+        WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = v.shop_id AND r2.status = 'published') <> 1;`)
+      push(`INSERT OR IGNORE INTO guest_recommendation_votes (guest_hash, recommendation_id, value, created_at)
+        SELECT gv.guest_hash, r.id, CASE WHEN gv.value = -1 THEN -1 ELSE 1 END, COALESCE(gv.created_at, CURRENT_TIMESTAMP)
+        FROM guest_votes gv
+        JOIN recommendations r ON r.shop_id = gv.shop_id AND r.status = 'published'
+        WHERE (SELECT COUNT(*) FROM recommendations r2 WHERE r2.shop_id = gv.shop_id AND r2.status = 'published') = 1;`)
+      push('DROP TABLE IF EXISTS votes;')
+      push('DROP TABLE IF EXISTS guest_votes;')
+    }
+
+    push('DROP INDEX IF EXISTS ux_recommendations_sheet_row;')
+    for (const ddl of extractInitStatements(['ux_recommendations_sheet_row'])) push(ddl)
+    push('DROP INDEX IF EXISTS ux_reports_sheet_row;')
+    for (const ddl of extractInitStatements(['ux_reports_sheet_row'])) push(ddl)
+    push('DROP VIEW IF EXISTS shop_stats;')
+    push(`${extractViewDefinition('shop_stats')};`)
   }
-
-  push('DROP INDEX IF EXISTS ux_recommendations_sheet_row;')
-  for (const ddl of extractInitStatements(['ux_recommendations_sheet_row'])) push(ddl)
-  push('DROP INDEX IF EXISTS ux_reports_sheet_row;')
-  for (const ddl of extractInitStatements(['ux_reports_sheet_row'])) push(ddl)
-  push('DROP VIEW IF EXISTS shop_stats;')
-  push(`${extractViewDefinition('shop_stats')};`)
 
   const header = [
     `-- szms Cloudflare D1 upgrade SQL (from: ${from} -> Route 2 / 25 tables)`,

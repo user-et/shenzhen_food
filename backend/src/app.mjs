@@ -59,7 +59,10 @@ export const BLOCKED_STATIC_PATHS = new Set([
   '/assets/404.html',
 ])
 
-const PRIVATE_NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'private, no-store', Vary: 'Cookie' })
+const PRIVATE_NO_STORE_HEADERS = Object.freeze({
+  'Cache-Control': 'private, no-store',
+  Vary: 'Cookie, Authorization, X-SZMS-Guest',
+})
 const STATIC_CATALOG_ROUTE_KIND = Object.freeze(Object.assign(Object.create(null), {
   '/api/bootstrap': 'bootstrap',
   '/api/meta': 'meta',
@@ -92,6 +95,23 @@ export function hasViewerCookieHeader(cookieHeader) {
       return true
     }
   }
+  return false
+}
+
+export function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return ''
+  const match = authHeader.trim().match(/^Bearer\s+(.+)$/i)
+  return match ? match[1].trim() : ''
+}
+
+export function hasViewerAuthHeaders(headers) {
+  if (!headers) return false
+  const get = typeof headers.get === 'function'
+    ? (name) => headers.get(name)
+    : (name) => headers[name] ?? headers[name.toLowerCase()]
+  if (hasViewerCookieHeader(get('cookie'))) return true
+  if (extractBearerToken(get('authorization'))) return true
+  if (String(get('x-szms-guest') ?? '').trim()) return true
   return false
 }
 
@@ -339,6 +359,7 @@ export function createFetchHandler({
   community,
   mapResolver,
   wechatClient = null,
+  heyboxClient = null,
   publicOrigin: configuredPublicOrigin = '',
   r2 = null,
   backupAdapter = null,
@@ -408,10 +429,10 @@ export function createFetchHandler({
   }
 
   async function servePublicCatalog(request, url, ctx, headOnly, kind, param = null) {
-    const hasCookie = hasViewerCookieHeader(request.headers.get('cookie'))
+    const hasViewerAuth = hasViewerAuthHeaders(request.headers)
     const ifNoneMatch = request.headers.get('if-none-match')
 
-    if (!hasCookie) {
+    if (!hasViewerAuth) {
       const edgeHit = await matchEdgeCacheResponse(edgeCache, url.href, ifNoneMatch, headOnly)
       if (edgeHit) return edgeHit
     }
@@ -426,12 +447,12 @@ export function createFetchHandler({
     const headers = new Headers({
       ...SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': hasCookie ? 'private, no-store' : publicCacheControl,
+      'Cache-Control': hasViewerAuth ? 'private, no-store' : publicCacheControl,
       ETag: encoded.etag,
-      Vary: 'Accept-Encoding, Cookie',
+      Vary: 'Accept-Encoding, Cookie, Authorization, X-SZMS-Guest',
     })
 
-    if (!hasCookie && edgeCache && typeof edgeCache.put === 'function') {
+    if (!hasViewerAuth && edgeCache && typeof edgeCache.put === 'function') {
       const cacheReq = new Request(url.href, { method: 'GET' })
       const cacheRes = new Response(encoded.bytes, { status: 200, headers: new Headers(headers) })
       trackEdgeKey(url.href)
@@ -471,6 +492,19 @@ export function createFetchHandler({
     authorizationUrl: () => { throw new Error('微信登录通道尚未配置') },
     exchangeCode: async () => { throw new Error('微信登录通道尚未配置') },
   }
+  const heybox = heyboxClient ?? {
+    isEnabled: () => false,
+    appId: () => '',
+    exchangeCode: async () => { throw apiError(503, 'heybox_not_configured', '小黑盒登录尚未配置') },
+  }
+
+  const isHeyboxMiniappClient = (request) => String(request.headers.get('x-szms-client') ?? '').trim().toLowerCase() === 'heybox-miniapp'
+
+  function extractSessionToken(request) {
+    const bearer = extractBearerToken(request.headers.get('authorization'))
+    if (bearer) return bearer
+    return parseCookies(request)[SESSION_COOKIE] || ''
+  }
 
   function resolvePublicOrigin(request, url) {
     if (configuredPublicOrigin) return String(configuredPublicOrigin).replace(/\/+$/, '')
@@ -481,11 +515,13 @@ export function createFetchHandler({
 
   async function resolveRequestViewer(request) {
     const cookies = parseCookies(request)
-    const sessionToken = cookies[SESSION_COOKIE] || ''
+    const bearerToken = extractBearerToken(request.headers.get('authorization'))
+    const sessionToken = bearerToken || cookies[SESSION_COOKIE] || ''
     const user = sessionToken ? await community.getSessionUser(sessionToken) : null
     if (user) return { user, sessionToken, guestCookieValue: null, viewer: { userId: user.id, guestHash: null } }
 
-    const rawGuest = cookies[GUEST_COOKIE] || ''
+    const headerGuest = String(request.headers.get('x-szms-guest') ?? '').trim()
+    const rawGuest = headerGuest || cookies[GUEST_COOKIE] || ''
     if (rawGuest) {
       const verified = await verifySignedGuestToken(rawGuest, resolveGuestSecret())
       if (verified.valid) {
@@ -504,7 +540,7 @@ export function createFetchHandler({
 
   async function resolveFeedbackActor(request, body = null) {
     const context = await resolveRequestViewer(request)
-    if (context.user) return { userId: context.user.id, guestHash: null, issuedGuestCookie: null }
+    if (context.user) return { userId: context.user.id, guestHash: null, issuedGuestCookie: null, activeGuestToken: null }
 
     const clientIp = getClientIp(request)
     const writeCheck = rateLimiter.consume(`guest_write:${clientIp}`, { limit: writeLimit, windowMs: writeWindowMs })
@@ -515,7 +551,12 @@ export function createFetchHandler({
     }
 
     if (context.guestCookieValue && context.viewer.guestHash) {
-      return { userId: null, guestHash: context.viewer.guestHash, issuedGuestCookie: null }
+      return {
+        userId: null,
+        guestHash: context.viewer.guestHash,
+        issuedGuestCookie: null,
+        activeGuestToken: context.guestCookieValue,
+      }
     }
 
     if (turnstileSecretKey) {
@@ -533,7 +574,12 @@ export function createFetchHandler({
     }
 
     const minted = await mintSignedGuestToken(resolveGuestSecret())
-    return { userId: null, guestHash: minted.guestHash, issuedGuestCookie: minted.cookieValue }
+    return {
+      userId: null,
+      guestHash: minted.guestHash,
+      issuedGuestCookie: minted.cookieValue,
+      activeGuestToken: minted.cookieValue,
+    }
   }
 
   const guestCookieHeaders = (actor, secure) => (actor.issuedGuestCookie
@@ -595,7 +641,11 @@ export function createFetchHandler({
     }
 
     if (pathname === '/api/auth/providers') {
-      return jsonResponse(200, { wechat: wechat.channels(), turnstileEnabled: Boolean(turnstileSecretKey) }, { headOnly })
+      return jsonResponse(200, {
+        wechat: wechat.channels(),
+        heybox: { enabled: heybox.isEnabled() },
+        turnstileEnabled: Boolean(turnstileSecretKey),
+      }, { headOnly })
     }
 
     if (pathname === '/api/auth/wechat/callback') {
@@ -677,7 +727,7 @@ export function createFetchHandler({
     const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/)
     if (itemMatch) {
       const id = requireDecodedParam(itemMatch, '无效的记录编号')
-      if (!hasViewerCookieHeader(request.headers.get('cookie'))) {
+      if (!hasViewerAuthHeaders(request.headers)) {
         return servePublicCatalog(request, url, ctx, headOnly, 'item', id)
       }
       const { viewer } = await resolveRequestViewer(request)
@@ -686,7 +736,7 @@ export function createFetchHandler({
       return jsonResponse(200, found, { headOnly, headers: PRIVATE_NO_STORE_HEADERS })
     }
 
-    if (pathname === '/api/items' && hasViewerCookieHeader(request.headers.get('cookie'))) {
+    if (pathname === '/api/items' && hasViewerAuthHeaders(request.headers)) {
       const { viewer } = await resolveRequestViewer(request)
       return jsonResponse(200, await repository.listItems(query, viewer), { headOnly, headers: PRIVATE_NO_STORE_HEADERS })
     }
@@ -704,7 +754,7 @@ export function createFetchHandler({
     const secure = requestIsSecure(request, url)
 
     if (pathname === '/api/auth/logout') {
-      const token = parseCookies(request)[SESSION_COOKIE] || ''
+      const token = extractSessionToken(request)
       if (token) await community.revokeSession(token)
       return jsonResponse(200, { ok: true }, { headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, '', 0, secure) } })
     }
@@ -716,7 +766,10 @@ export function createFetchHandler({
       const actor = await resolveFeedbackActor(request, body)
       const result = await community.toggleShopCheckin({ userId: actor.userId, guestHash: actor.guestHash, shopId: id })
       await notifyCatalogMutated(url.origin, ctx, [`/api/items/${encodeURIComponent(result.shopId || id)}`])
-      return jsonResponse(200, result, { headers: guestCookieHeaders(actor, secure) })
+      const payload = !actor.userId && actor.activeGuestToken && isHeyboxMiniappClient(request)
+        ? { ...result, guestToken: actor.activeGuestToken }
+        : result
+      return jsonResponse(200, payload, { headers: guestCookieHeaders(actor, secure) })
     }
 
     const recVoteMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/vote$/)
@@ -731,7 +784,10 @@ export function createFetchHandler({
         result.shopId ? `/api/items/${encodeURIComponent(result.shopId)}` : null,
         `/api/items/${encodeURIComponent(id)}`,
       ])
-      return jsonResponse(200, result, { headers: guestCookieHeaders(actor, secure) })
+      const payload = !actor.userId && actor.activeGuestToken && isHeyboxMiniappClient(request)
+        ? { ...result, guestToken: actor.activeGuestToken }
+        : result
+      return jsonResponse(200, payload, { headers: guestCookieHeaders(actor, secure) })
     }
 
     const reviewWithdrawMatch = pathname.match(/^\/api\/shops\/([^/]+)\/review\/withdraw$/)
@@ -841,11 +897,60 @@ export function createFetchHandler({
       return jsonResponse(200, result)
     }
 
+    if (pathname === '/api/auth/heybox/login') {
+      if (!heybox.isEnabled()) throw apiError(503, 'heybox_not_configured', '小黑盒登录尚未配置')
+      const body = await readJsonBody(request)
+      const code = typeof body.code === 'string' ? body.code.trim() : ''
+      if (!code || code.length > 512) throw apiError(400, 'invalid_code', '缺少有效的小黑盒授权码')
+      let inviteCode = null
+      if (body.inviteCode !== undefined && body.inviteCode !== null && body.inviteCode !== '') {
+        if (typeof body.inviteCode !== 'string' || !body.inviteCode.trim()) {
+          throw apiError(400, 'invalid_invite', '邀请码格式无效')
+        }
+        inviteCode = body.inviteCode.trim()
+      }
+      const identity = await heybox.exchangeCode(code)
+      const session = await community.loginWithHeybox({
+        appId: heybox.appId(),
+        appUserId: identity.appUserId,
+        nickname: identity.nickname,
+        avatarUrl: identity.avatar,
+        inviteCode,
+      })
+      return jsonResponse(200, {
+        ok: true,
+        token: session.token,
+        user: session.user,
+        boundAccount: session.boundAccount,
+        autoCreated: session.autoCreated,
+      })
+    }
+
+    if (pathname === '/api/auth/heybox/bind') {
+      const user = await requireUser(request)
+      if (!heybox.isEnabled()) throw apiError(503, 'heybox_not_configured', '小黑盒登录尚未配置')
+      const body = await readJsonBody(request)
+      const code = typeof body.code === 'string' ? body.code.trim() : ''
+      if (!code || code.length > 512) throw apiError(400, 'invalid_code', '缺少有效的小黑盒授权码')
+      const identity = await heybox.exchangeCode(code)
+      const updatedUser = await community.bindHeyboxIdentity({
+        userId: user.id,
+        appId: heybox.appId(),
+        appUserId: identity.appUserId,
+        nickname: identity.nickname,
+        avatarUrl: identity.avatar,
+      })
+      return jsonResponse(200, { ok: true, user: updatedUser })
+    }
+
     if (pathname === '/api/auth/login') {
       const body = await readJsonBody(request)
       const session = await community.loginWithCode(body.code)
       if (!session) throw apiError(401, 'invalid_invite', '邀请码无效或已失效')
-      return jsonResponse(200, { user: session.user }, {
+      const payload = isHeyboxMiniappClient(request)
+        ? { ok: true, user: session.user, token: session.token }
+        : { user: session.user }
+      return jsonResponse(200, payload, {
         headers: { 'Set-Cookie': buildCookieHeader(SESSION_COOKIE, session.token, SESSION_MAX_AGE_SECONDS, secure) },
       })
     }
