@@ -21,6 +21,7 @@ import {
   restoreBackupToSqlite,
 } from '../scripts/d1-backup.mjs'
 import { extractShopStatsViewDefinition, migrateVotes } from '../scripts/migrate-votes.mjs'
+import { migrateHeybox } from '../scripts/migrate-heybox.mjs'
 import { migrateAll } from '../scripts/migrate-all.mjs'
 import { parseSheetPayload, parseSheetPayloadAsync, walk } from '../scripts/sheet-codec.mjs'
 import { decodeEntities, mergeCookies, validateTabResponse } from '../scripts/fetch-sheet.mjs'
@@ -986,6 +987,141 @@ test('catalog_version is volatile for contentHash and export-d1.mjs atomically i
       'export-d1.mjs must atomically increment remote D1 catalog_version (50 -> 51) instead of overwriting with local 2',
     )
     remoteD1.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('migrate-heybox.mjs and d1-upgrade-sql (pre-heybox) upgrade legacy auth_identities idempotently while preserving rows and indexes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'szms-migrate-heybox-'))
+  const localPath = join(dir, 'legacy-auth.sqlite')
+  const d1Path = join(dir, 'd1-legacy-auth.sqlite')
+  const backupDir = join(dir, 'backups')
+  const LEGACY_AUTH_DDL = `
+    CREATE TABLE auth_identities (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat')),
+      channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app')),
+      app_id TEXT NOT NULL,
+      openid TEXT NOT NULL,
+      unionid TEXT,
+      nickname TEXT,
+      avatar_url TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_login_at TEXT,
+      UNIQUE (provider, app_id, openid),
+      UNIQUE (user_id, channel)
+    );
+    CREATE INDEX idx_auth_identities_user ON auth_identities(user_id);
+    CREATE INDEX idx_auth_identities_unionid ON auth_identities(provider, unionid);
+  `
+  try {
+    // 1) Local SQLite migration via migrate-heybox.mjs
+    buildV2Database({ sourcePath: fixturePath, dbPath: localPath })
+    const db = new DatabaseSync(localPath)
+    db.exec('PRAGMA foreign_keys = ON')
+    db.exec('DROP TABLE auth_identities;')
+    db.exec(LEGACY_AUTH_DDL)
+    db.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-wx-1', '微信老用户', 'member')").run()
+    db.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid, unionid, nickname, avatar_url)
+      VALUES ('ai-wx-1', 'u-wx-1', 'wechat', 'service_account', 'wx-app', 'wx-open-1', 'wx-union-1', '微信老用户', 'https://wx.example/a.png')
+    `).run()
+    assert.throws(() => {
+      db.prepare(`
+        INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid)
+        VALUES ('ai-hb-fail', 'u-wx-1', 'heybox', 'miniapp', 'hb-app', 'hb-user-1')
+      `).run()
+    }, /CHECK constraint failed/)
+    db.close()
+
+    const first = migrateHeybox({ dbPath: localPath, backup: true, backupDir })
+    assert.equal(first.changed, true)
+    assert.ok(first.backup && existsSync(first.backup))
+    assert.equal(readdirSync(backupDir).filter((n) => n.endsWith('.sqlite')).length, 1)
+
+    // Second run is a no-op and takes no extra backup.
+    const second = migrateHeybox({ dbPath: localPath, backup: true, backupDir })
+    assert.equal(second.changed, false)
+    assert.equal(second.backup, null)
+    assert.equal(readdirSync(backupDir).filter((n) => n.endsWith('.sqlite')).length, 1)
+
+    const upgraded = new DatabaseSync(localPath)
+    upgraded.exec('PRAGMA foreign_keys = ON')
+    const preserved = upgraded.prepare("SELECT * FROM auth_identities WHERE id = 'ai-wx-1'").get()
+    assert.equal(preserved?.user_id, 'u-wx-1')
+    assert.equal(preserved?.provider, 'wechat')
+    assert.equal(preserved?.channel, 'service_account')
+    assert.equal(preserved?.unionid, 'wx-union-1')
+    assert.equal(preserved?.nickname, '微信老用户')
+
+    const indexes = upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'auth_identities'")
+      .all().map((r) => r.name)
+    assert.ok(indexes.includes('idx_auth_identities_user'))
+    assert.ok(indexes.includes('idx_auth_identities_unionid'))
+
+    // Same user can now also bind a heybox miniapp identity.
+    upgraded.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid, nickname)
+      VALUES ('ai-hb-1', 'u-wx-1', 'heybox', 'miniapp', 'hb-app', 'hb-user-1', '小黑盒老用户')
+    `).run()
+    assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM auth_identities WHERE user_id = ?').get('u-wx-1').n, 2)
+    assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), [])
+    upgraded.close()
+
+    // 2) D1 upgrade SQL (`--from pre-heybox`) has zero PRAGMA/BEGIN/COMMIT and upgrades cleanly.
+    const d1 = new DatabaseSync(d1Path)
+    d1.exec('PRAGMA foreign_keys = ON')
+    d1.exec(readFileSync(d1InitPath, 'utf8'))
+    d1.exec('DROP TABLE auth_identities;')
+    d1.exec(LEGACY_AUTH_DDL)
+    d1.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-d1-wx', 'D1微信用户', 'member')").run()
+    d1.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid)
+      VALUES ('ai-d1-wx', 'u-d1-wx', 'wechat', 'website_app', 'wx-web', 'wx-web-1')
+    `).run()
+
+    const upgradeHeybox = generateD1UpgradeSql({ from: 'pre-heybox' })
+    assert.ok(!/^\s*(?:BEGIN|COMMIT|ROLLBACK|PRAGMA|VACUUM)\b/im.test(upgradeHeybox.sql))
+    executeD1Statements(d1, upgradeHeybox.sql)
+
+    assert.equal(d1.prepare("SELECT openid FROM auth_identities WHERE id = 'ai-d1-wx'").get()?.openid, 'wx-web-1')
+    d1.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid)
+      VALUES ('ai-d1-hb', 'u-d1-wx', 'heybox', 'miniapp', 'hb-d1', 'hb-d1-user')
+    `).run()
+    const d1Indexes = d1.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'auth_identities'")
+      .all().map((r) => r.name)
+    assert.ok(d1Indexes.includes('idx_auth_identities_user'))
+    assert.ok(d1Indexes.includes('idx_auth_identities_unionid'))
+    assert.deepEqual(d1.prepare('PRAGMA foreign_key_check').all(), [])
+    d1.close()
+
+    // 3) Default `d1:upgrade` (`pre-d038e1e`) also rebuilds pre-heybox auth_identities on an existing 25-table D1 DB.
+    const d1DefaultPath = join(dir, 'd1-default-upgrade.sqlite')
+    const d1Def = new DatabaseSync(d1DefaultPath)
+    d1Def.exec('PRAGMA foreign_keys = ON')
+    d1Def.exec(readFileSync(d1InitPath, 'utf8'))
+    d1Def.exec('DROP TABLE auth_identities;')
+    d1Def.exec(LEGACY_AUTH_DDL)
+    d1Def.exec('CREATE TABLE votes (user_id TEXT NOT NULL, shop_id TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user_id, shop_id));')
+    d1Def.exec('CREATE TABLE guest_votes (guest_hash TEXT NOT NULL, shop_id TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (guest_hash, shop_id));')
+    d1Def.prepare("INSERT INTO users(id, display_name, role) VALUES ('u-def-wx', '默认升级用户', 'member')").run()
+    d1Def.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid)
+      VALUES ('ai-def-wx', 'u-def-wx', 'wechat', 'service_account', 'wx-def', 'wx-def-1')
+    `).run()
+    const defaultUpgrade = generateD1UpgradeSql()
+    executeD1Statements(d1Def, defaultUpgrade.sql)
+    assert.equal(d1Def.prepare("SELECT openid FROM auth_identities WHERE id = 'ai-def-wx'").get()?.openid, 'wx-def-1')
+    d1Def.prepare(`
+      INSERT INTO auth_identities(id, user_id, provider, channel, app_id, openid)
+      VALUES ('ai-def-hb', 'u-def-wx', 'heybox', 'miniapp', 'hb-def', 'hb-def-1')
+    `).run()
+    assert.deepEqual(d1Def.prepare('PRAGMA foreign_key_check').all(), [])
+    d1Def.close()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

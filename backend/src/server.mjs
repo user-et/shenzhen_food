@@ -19,6 +19,7 @@ import { createNodeSqliteAdapter } from './node-sqlite-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
+import { createHeyboxClient } from './heybox.mjs'
 import { createWechatClient } from './wechat.mjs'
 import { createRateLimiter } from './rate-limit.mjs'
 import { syncSheetToDatabase } from './sheet-sync.mjs'
@@ -32,7 +33,7 @@ import {
   SECURITY_HEADERS,
   createFetchHandler,
   decodePath,
-  hasViewerCookieHeader,
+  hasViewerAuthHeaders,
   isBlockedStaticPath,
   matchPublicCatalogRoute,
   parseNonNegativeInt,
@@ -290,12 +291,19 @@ export function verifyDatabaseSchema(db, dbPath) {
   const missingStatsCols = existingObjects.has('shop_stats')
     ? REQUIRED_SHOP_STATS_COLUMNS.filter((col) => !new Set(db.prepare('PRAGMA table_info(shop_stats)').all().map((r) => r.name)).has(col))
     : []
+  const authIdentitiesSql = existingObjects.has('auth_identities')
+    ? (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'auth_identities'").get()?.sql ?? '')
+    : ''
+  const missingHeyboxAuth = existingObjects.has('auth_identities')
+    && (!/provider\s+IN\s*\([^)]*'heybox'/i.test(authIdentitiesSql)
+      || !/channel\s+IN\s*\([^)]*'miniapp'/i.test(authIdentitiesSql))
 
-  if (missingTables.length > 0 || missingViews.length > 0 || missingStatsCols.length > 0) {
+  if (missingTables.length > 0 || missingViews.length > 0 || missingStatsCols.length > 0 || missingHeyboxAuth) {
     const details = []
     if (missingTables.length > 0) details.push(`缺少表：${missingTables.join(', ')}`)
     if (missingViews.length > 0) details.push(`缺少视图：${missingViews.join(', ')}`)
     if (missingStatsCols.length > 0) details.push(`shop_stats 视图缺少列：${missingStatsCols.join(', ')}`)
+    if (missingHeyboxAuth) details.push('auth_identities 缺少 heybox/miniapp 身份约束')
     const error = new Error(
       `运行库 Schema 版本不兼容（${dbPath}）：${details.join('；')}。`
       + '请先运行 `pnpm migrate:all` 升级现有数据库后再启动服务；如果是全新空库请运行 `pnpm build:db`。',
@@ -352,6 +360,11 @@ export function createServer(options = {}) {
     serviceAccount: { appId: process.env.SZMS_WECHAT_SERVICE_APP_ID, appSecret: process.env.SZMS_WECHAT_SERVICE_APP_SECRET },
     websiteApp: { appId: process.env.SZMS_WECHAT_WEBSITE_APP_ID, appSecret: process.env.SZMS_WECHAT_WEBSITE_APP_SECRET },
   })
+  const heyboxClient = options.heyboxClient ?? createHeyboxClient({
+    miniProgramId: process.env.SZMS_HEYBOX_MINIPROGRAM_ID,
+    miniProgramSecret: process.env.SZMS_HEYBOX_MINIPROGRAM_SECRET,
+    apiBase: process.env.SZMS_HEYBOX_API_BASE,
+  })
 
   Promise.all([repository.getMeta(), repository.getStats()]).catch(() => {})
 
@@ -393,6 +406,7 @@ export function createServer(options = {}) {
     community,
     mapResolver,
     wechatClient,
+    heyboxClient,
     publicOrigin: options.publicOrigin ?? process.env.SZMS_PUBLIC_ORIGIN ?? '',
     r2,
     backupAdapter: readAdapter,
@@ -448,7 +462,7 @@ export function createServer(options = {}) {
       return true
     }
 
-    if (hasViewerCookieHeader(req.headers.cookie)) return false
+    if (hasViewerAuthHeaders(req.headers)) return false
     const matched = matchPublicCatalogRoute(url)
     if (!matched) return false
 
@@ -464,7 +478,7 @@ export function createServer(options = {}) {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': DEFAULT_NODE_PUBLIC_CACHE_CONTROL,
       ETag: encoded.etag,
-      Vary: 'Accept-Encoding, Cookie',
+      Vary: 'Accept-Encoding, Cookie, Authorization, X-SZMS-Guest',
     }
     if (matchesIfNoneMatch(req.headers['if-none-match'], encoded.etag)) {
       res.writeHead(304, baseHeaders)

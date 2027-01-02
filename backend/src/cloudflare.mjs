@@ -11,6 +11,7 @@ import { createD1Adapter } from './db-adapter.mjs'
 import { createAsyncRepository } from './repository-core.mjs'
 import { createAsyncCommunityStore } from './community-core.mjs'
 import { createBaiduMapResolver } from './baidu-map.mjs'
+import { createHeyboxClient } from './heybox.mjs'
 import { createWechatClient } from './wechat.mjs'
 import { createRateLimiter } from './rate-limit.mjs'
 import { createR2Backup } from './r2-backup.mjs'
@@ -25,7 +26,7 @@ import {
   SECURITY_HEADERS,
   createFetchHandler,
   hasFileExtension,
-  hasViewerCookieHeader,
+  hasViewerAuthHeaders,
   isBlockedStaticPath,
   matchEdgeCacheResponse,
   matchPublicCatalogRoute,
@@ -119,6 +120,13 @@ function buildAppFromEnv(env, overrides = {}) {
     fetchImpl: overrides.wechatFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
   })
 
+  const heyboxClient = overrides.heyboxClient ?? createHeyboxClient({
+    miniProgramId: env?.SZMS_HEYBOX_MINIPROGRAM_ID,
+    miniProgramSecret: env?.SZMS_HEYBOX_MINIPROGRAM_SECRET,
+    apiBase: env?.SZMS_HEYBOX_API_BASE,
+    fetchImpl: overrides.heyboxFetchImpl ?? overrides.fetchImpl ?? globalThis.fetch,
+  })
+
   const autoSync = String(env?.SZMS_AUTO_SYNC ?? '0') === '1'
   const syncConfig = {
     docId: env?.SZMS_SYNC_DOC_ID || DEFAULT_DOC_ID,
@@ -142,6 +150,7 @@ function buildAppFromEnv(env, overrides = {}) {
     community,
     mapResolver,
     wechatClient,
+    heyboxClient,
     publicOrigin: overrides.publicOrigin ?? env?.SZMS_PUBLIC_ORIGIN ?? '',
     r2,
     backupAdapter: adapter,
@@ -193,7 +202,7 @@ export async function handleCloudflareRequest(request, env, ctx = null, override
       isApi
       && (method === 'GET' || headOnly)
       && matchPublicCatalogRoute(url)
-      && !hasViewerCookieHeader(request.headers.get('cookie'))
+      && !hasViewerAuthHeaders(request.headers)
     ) {
       const edgeHit = await matchEdgeCacheResponse(
         resolveDefaultEdgeCache(overrides),

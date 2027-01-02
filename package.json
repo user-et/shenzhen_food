@@ -19,6 +19,7 @@
     "migrate:votes": "node database/scripts/migrate-votes.mjs",
     "migrate:reviews": "node database/scripts/migrate-reviews.mjs",
     "migrate:wechat": "node database/scripts/migrate-wechat.mjs",
+    "migrate:heybox": "node database/scripts/migrate-heybox.mjs",
     "migrate:source-reviews": "node database/scripts/migrate-source-reviews.mjs",
     "approve:commenters": "node database/scripts/approve-source-commenters.mjs",
     "d1:export": "node database/scripts/export-d1.mjs",

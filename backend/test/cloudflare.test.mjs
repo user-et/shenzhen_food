@@ -24,6 +24,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { deflateSync } from 'node:zlib'
 
 import { buildV2Database } from '../../database/scripts/build-v2.mjs'
+import { migrateAll } from '../../database/scripts/migrate-all.mjs'
 import { TABLE_COLUMNS, TABLE_INSERT_ORDER, verifyBackupPayload } from '../../database/lib/backup-format.mjs'
 import { mintSignedGuestToken, sha256Hex, verifySignedGuestToken } from '../src/crypto.mjs'
 import { createRateLimiter } from '../src/rate-limit.mjs'
@@ -1177,6 +1178,47 @@ test('P1-4 startup schema validation rejects unmigrated old VPS DB with actionab
       (err) => err?.code === 'schema_outdated' && /migrate:all/.test(err.message),
     )
 
+    // Pre-heybox auth_identities CHECK constraint is also rejected at startup until migrated.
+    const legacyAuthDbPath = join(tmpDir, 'legacy-auth-only.sqlite')
+    buildV2Database({ sourcePath: FIXTURE_SOURCE, dbPath: legacyAuthDbPath })
+    const legacyAuthDb = new DatabaseSync(legacyAuthDbPath)
+    legacyAuthDb.exec(`
+      DROP TABLE auth_identities;
+      CREATE TABLE auth_identities (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL DEFAULT 'wechat' CHECK (provider IN ('wechat')),
+        channel TEXT NOT NULL CHECK (channel IN ('service_account', 'website_app')),
+        app_id TEXT NOT NULL,
+        openid TEXT NOT NULL,
+        unionid TEXT,
+        nickname TEXT,
+        avatar_url TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_login_at TEXT,
+        UNIQUE (provider, app_id, openid),
+        UNIQUE (user_id, channel)
+      );
+    `)
+    legacyAuthDb.close()
+    assert.throws(
+      () => createServer({ dbPath: legacyAuthDbPath, frontendDir: FRONTEND_DIR }),
+      (err) => err?.code === 'schema_outdated' && /heybox/.test(err.message) && /migrate:all/.test(err.message),
+    )
+    const migrated = migrateAll({ dbPath: legacyAuthDbPath, backup: false })
+    assert.equal(migrated.steps.heybox, true)
+    const okServer = createServer({ dbPath: legacyAuthDbPath, frontendDir: FRONTEND_DIR, backupIntervalMs: 0 })
+    try {
+      await new Promise((resolveListen, rejectListen) => {
+        okServer.once('error', rejectListen)
+        okServer.listen(0, '127.0.0.1', resolveListen)
+      })
+    } finally {
+      okServer.closeAllConnections?.()
+      await new Promise((r) => okServer.close(r))
+    }
+
     // Explicit Baidu link with trailing Chinese text returns ASCII-safe 302 Location, never 500.
     const env = { DB: d1 }
     const shopRow = sqliteDb.prepare("SELECT id FROM shops WHERE name = '测试带地图链接小馆'").get()
@@ -1338,6 +1380,195 @@ test('Cloudflare Edge Cache serves anonymous public APIs with 0 D1 SQL, isolates
     )
   } finally {
     globalThis.caches = prevCaches
+    sqliteDb.close()
+  }
+})
+
+test('Cloudflare Workers handles Xiaoheihe OAuth, Bearer auth, X-SZMS-Guest, and edge-cache bypass on D1', async () => {
+  const { sqliteDb, d1 } = createSeededD1Fixture()
+  const edgeStore = new Map()
+  const edgeCache = {
+    async match(req) {
+      const key = typeof req === 'string' ? req : req.url
+      const hit = edgeStore.get(key)
+      if (!hit) return undefined
+      return new Response(hit.body.slice(0), { status: hit.status, headers: new Headers(hit.headers) })
+    },
+    async put(req, res) {
+      const key = typeof req === 'string' ? req : req.url
+      const body = new Uint8Array(await res.clone().arrayBuffer())
+      edgeStore.set(key, { status: res.status, headers: [...res.headers.entries()], body })
+    },
+    async delete(req) {
+      const key = typeof req === 'string' ? req : req.url
+      return edgeStore.delete(key)
+    },
+  }
+  try {
+    const shopRow = sqliteDb.prepare("SELECT id FROM shops WHERE name = '测试牛腩饭店'").get()
+    const recRow = sqliteDb.prepare('SELECT id FROM recommendations WHERE shop_id = ? LIMIT 1').get(shopRow.id)
+
+    // 1) Disabled when env vars are missing.
+    const disabledProviders = await handleCloudflareRequest(
+      new Request('https://szms.example/api/auth/providers'),
+      { DB: d1 },
+      makeCtx(),
+      { edgeCache },
+    )
+    assert.deepEqual((await disabledProviders.json()).heybox, { enabled: false })
+    const disabledLogin = await handleCloudflareRequest(
+      new Request('https://szms.example/api/auth/heybox/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-szms-csrf': '1' },
+        body: JSON.stringify({ code: 'abc' }),
+      }),
+      { DB: d1 },
+      makeCtx(),
+      { edgeCache },
+    )
+    assert.equal(disabledLogin.status, 503)
+    assert.equal((await disabledLogin.json()).error.code, 'heybox_not_configured')
+
+    // 2) Enabled via env vars with mock Heybox OpenAPI fetch.
+    const env = {
+      DB: d1,
+      SZMS_GUEST_SECRET: 'cf-heybox-guest-secret-0123456789abcdef',
+      SZMS_HEYBOX_MINIPROGRAM_ID: 'cf-hb-id',
+      SZMS_HEYBOX_MINIPROGRAM_SECRET: 'cf-hb-secret',
+      SZMS_HEYBOX_API_BASE: 'https://hb-cf.example',
+    }
+    const heyboxFetchImpl = async (url, init = {}) => {
+      if (String(url) === 'https://hb-cf.example/user_miniprogram/openapi/v1/oauth/token') {
+        assert.equal(init.headers?.Authorization, `Basic ${btoa('cf-hb-id:cf-hb-secret')}`)
+        const parsed = JSON.parse(init.body)
+        if (parsed.code === 'cf-hb-ok') {
+          return new Response(JSON.stringify({ access_token: 'cf-hb-at-1', scope: 'openid profile' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'do not leak' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (String(url) === 'https://hb-cf.example/user_miniprogram/openapi/v1/user') {
+        assert.equal(init.headers?.Authorization, 'Bearer cf-hb-at-1')
+        return new Response(JSON.stringify({ app_user_id: 'cf-hb-u-1', nickname: '云端盒友', avatar: null }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      throw new Error(`Unexpected url ${url}`)
+    }
+
+    const enabledProviders = await handleCloudflareRequest(
+      new Request('https://szms.example/api/auth/providers'),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.deepEqual((await enabledProviders.json()).heybox, { enabled: true })
+
+    // Prime anonymous edge cache for /api/items/:id.
+    const anonItem = await handleCloudflareRequest(
+      new Request(`https://szms.example/api/items/${encodeURIComponent(shopRow.id)}`),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal(anonItem.status, 200)
+    assert.equal((await anonItem.json()).item.checkedIn, false)
+
+    // Login via Heybox on Workers D1.
+    const loginRes = await handleCloudflareRequest(
+      new Request('https://szms.example/api/auth/heybox/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-szms-csrf': '1' },
+        body: JSON.stringify({ code: 'cf-hb-ok' }),
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal(loginRes.status, 200)
+    assert.equal(loginRes.headers.get('cache-control'), 'no-store')
+    const loginBody = await loginRes.json()
+    assert.equal(loginBody.ok, true)
+    assert.equal(loginBody.autoCreated, true)
+    assert.equal(loginBody.user.displayName, '云端盒友')
+    assert.equal(loginBody.user.heyboxBound, true)
+
+    // Bearer auth works for /api/auth/me and checkin, and bypasses edge cache on /api/items/:id.
+    const meRes = await handleCloudflareRequest(
+      new Request('https://szms.example/api/auth/me', {
+        headers: { authorization: `Bearer ${loginBody.token}` },
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal((await meRes.json()).user.id, loginBody.user.id)
+
+    const checkinRes = await handleCloudflareRequest(
+      new Request(`https://szms.example/api/shops/${encodeURIComponent(shopRow.id)}/checkin`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${loginBody.token}`,
+          'x-szms-csrf': '1',
+          'x-szms-client': 'heybox-miniapp',
+        },
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    const checkinBody = await checkinRes.json()
+    assert.equal(checkinBody.checkedIn, true)
+    assert.equal('guestToken' in checkinBody, false, 'Logged-in checkin must not return guestToken')
+
+    const bearerItem = await handleCloudflareRequest(
+      new Request(`https://szms.example/api/items/${encodeURIComponent(shopRow.id)}`, {
+        headers: { authorization: `Bearer ${loginBody.token}` },
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal(bearerItem.headers.get('cache-control'), 'private, no-store')
+    assert.equal((await bearerItem.json()).item.checkedIn, true)
+
+    // Miniapp guest vote returns guestToken and X-SZMS-Guest bypasses edge cache.
+    const guestVoteRes = await handleCloudflareRequest(
+      new Request(`https://szms.example/api/recommendations/${encodeURIComponent(recRow.id)}/vote`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-szms-csrf': '1',
+          'x-szms-client': 'heybox-miniapp',
+          'cf-connecting-ip': '203.0.113.55',
+        },
+        body: JSON.stringify({ value: 1 }),
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal(guestVoteRes.status, 200)
+    const guestVoteBody = await guestVoteRes.json()
+    assert.ok(guestVoteBody.guestToken?.startsWith('v1.'))
+
+    const guestItem = await handleCloudflareRequest(
+      new Request(`https://szms.example/api/items/${encodeURIComponent(shopRow.id)}`, {
+        headers: { 'x-szms-guest': guestVoteBody.guestToken },
+      }),
+      env,
+      makeCtx(),
+      { edgeCache, heyboxFetchImpl },
+    )
+    assert.equal(guestItem.headers.get('cache-control'), 'private, no-store')
+    assert.equal((await guestItem.json()).recommendations.find((r) => r.id === recRow.id).myVote, 1)
+  } finally {
     sqliteDb.close()
   }
 })

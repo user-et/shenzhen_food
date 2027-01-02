@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { buildV2Database } from '../../database/scripts/build-v2.mjs'
 import { createCommunityStore } from '../src/community.mjs'
+import { createHeyboxClient } from '../src/heybox.mjs'
 import { createServer } from '../src/server.mjs'
 
 const liveSourcePath = fileURLToPath(new URL('../../database/source/sheet-data.json', import.meta.url))
@@ -61,6 +62,68 @@ const fakeWechat = {
   },
 }
 
+const heyboxFixtures = new Map()
+const heyboxTokens = new Map()
+const expectedHeyboxBasic = `Basic ${Buffer.from('hb-miniapp-test:hb-secret-test').toString('base64')}`
+const fakeHeyboxClient = createHeyboxClient({
+  miniProgramId: 'hb-miniapp-test',
+  miniProgramSecret: 'hb-secret-test',
+  apiBase: 'https://heybox.example',
+  fetchImpl: async (url, init = {}) => {
+    const target = String(url)
+    if (target === 'https://heybox.example/user_miniprogram/openapi/v1/oauth/token') {
+      assert.equal(init.method, 'POST')
+      assert.equal(init.headers?.Authorization, expectedHeyboxBasic)
+      assert.equal(init.headers?.['Content-Type'], 'application/json')
+      const body = JSON.parse(init.body)
+      assert.equal(body.grant_type, 'authorization_code')
+      const fixture = heyboxFixtures.get(body.code)
+      if (!fixture) {
+        return new Response(JSON.stringify({
+          error: 'invalid_grant',
+          error_description: 'SECRET_UPSTREAM_GRANT_DETAIL_DO_NOT_LEAK',
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      if (fixture.tokenError) {
+        return new Response(JSON.stringify(fixture.tokenError.body), {
+          status: fixture.tokenError.status,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      const accessToken = `hb-access-${body.code}`
+      heyboxTokens.set(accessToken, fixture)
+      return new Response(JSON.stringify({
+        access_token: accessToken,
+        scope: fixture.scope ?? 'openid profile',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (target === 'https://heybox.example/user_miniprogram/openapi/v1/user') {
+      assert.equal(init.method, 'GET')
+      const auth = String(init.headers?.Authorization ?? '')
+      assert.ok(auth.startsWith('Bearer '))
+      const fixture = heyboxTokens.get(auth.slice('Bearer '.length))
+      if (!fixture) {
+        return new Response(JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'SECRET_UPSTREAM_TOKEN_DETAIL',
+        }), { status: 401, headers: { 'content-type': 'application/json' } })
+      }
+      if (fixture.userError) {
+        return new Response(JSON.stringify(fixture.userError.body), {
+          status: fixture.userError.status,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({
+        app_user_id: fixture.appUserId,
+        nickname: fixture.nickname,
+        avatar: fixture.avatar,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`Unexpected Heybox fetch URL: ${target}`)
+  },
+})
+
 before(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), 'szms-community-'))
   dbPath = join(tmpDir, 'test.sqlite')
@@ -87,6 +150,7 @@ before(async () => {
     dbPath,
     frontendDir,
     wechatClient: fakeWechat,
+    heyboxClient: fakeHeyboxClient,
     guestSecret: 'test-community-hmac-secret-0123456789abcdef',
     guestRateLimits: { mintLimit: 2, mintWindowMs: 60_000, writeLimit: 30, writeWindowMs: 60_000 },
   })
@@ -815,5 +879,430 @@ test('Node catalog cache invalidates immediately on vote/checkin/review/submissi
   assert.notEqual(tipsAfter.headers.get('etag'), tipsEtagBefore)
   const tipsAfterBody = await tipsAfter.json()
   assert.ok(tipsAfterBody.tips.some((t) => t.id === 'tip-external-sync-test'))
+})
+
+test('Xiaoheihe miniapp auth: login (auto-create, repeat, invite-code bind, error mapping), bind, Bearer auth, X-SZMS-Guest, and X-SZMS-Client', async () => {
+  // 1) /api/auth/providers reports heybox.enabled = true.
+  const providers = await call('/api/auth/providers')
+  assert.equal(providers.response.status, 200)
+  assert.deepEqual(providers.body.heybox, { enabled: true })
+
+  // 2) Auto-create new member user with profile scope.
+  heyboxFixtures.set('hb-code-auto-1', {
+    appUserId: 'hb-uid-auto-1',
+    nickname: '盒友吃货一号',
+    avatar: 'https://cdn.xiaoheihe.cn/avatar1.png',
+    scope: 'openid profile',
+  })
+  const autoLogin = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-auto-1' },
+  })
+  assert.equal(autoLogin.response.status, 200)
+  assert.equal(autoLogin.response.headers.get('cache-control'), 'no-store')
+  assert.equal(autoLogin.body.ok, true)
+  assert.ok(typeof autoLogin.body.token === 'string' && autoLogin.body.token.length >= 20)
+  assert.equal(autoLogin.body.autoCreated, true)
+  assert.equal(autoLogin.body.boundAccount, false)
+  assert.equal(autoLogin.body.user.displayName, '盒友吃货一号')
+  assert.equal(autoLogin.body.user.role, 'member')
+  assert.equal(autoLogin.body.user.heyboxBound, true)
+
+  // Auto-create without profile scope falls back to '小黑盒食客' and drops nickname/avatar.
+  heyboxFixtures.set('hb-code-openid-only', {
+    appUserId: 'hb-uid-openid-only',
+    nickname: '不应读取的昵称',
+    avatar: 'https://cdn.xiaoheihe.cn/should-not-store.png',
+    scope: 'openid',
+  })
+  const openidOnlyLogin = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-openid-only' },
+  })
+  assert.equal(openidOnlyLogin.response.status, 200)
+  assert.equal(openidOnlyLogin.body.autoCreated, true)
+  assert.equal(openidOnlyLogin.body.user.displayName, '小黑盒食客')
+  assert.equal(openidOnlyLogin.body.user.heyboxBound, true)
+
+  // 3) Repeat login for same app_user_id reuses user and updates nickname/avatar.
+  heyboxFixtures.set('hb-code-auto-1-repeat', {
+    appUserId: 'hb-uid-auto-1',
+    nickname: '盒友吃货一号改名',
+    avatar: 'https://cdn.xiaoheihe.cn/avatar1-v2.png',
+    scope: 'openid profile',
+  })
+  const repeatLogin = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-auto-1-repeat' },
+  })
+  assert.equal(repeatLogin.response.status, 200)
+  assert.equal(repeatLogin.body.ok, true)
+  assert.equal(repeatLogin.body.autoCreated, false)
+  assert.equal(repeatLogin.body.boundAccount, false)
+  assert.equal(repeatLogin.body.user.id, autoLogin.body.user.id)
+  const storedIdentity = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const row = storedIdentity.prepare("SELECT nickname, avatar_url, last_login_at FROM auth_identities WHERE provider = 'heybox' AND openid = 'hb-uid-auto-1'").get()
+    assert.equal(row.nickname, '盒友吃货一号改名')
+    assert.equal(row.avatar_url, 'https://cdn.xiaoheihe.cn/avatar1-v2.png')
+    assert.ok(row.last_login_at)
+  } finally {
+    storedIdentity.close()
+  }
+
+  // 4) Invite-code bind via POST /api/auth/heybox/login { code, inviteCode }.
+  const preCreated = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: '预设盒友审核员', role: 'reviewer' },
+  })
+  assert.equal(preCreated.response.status, 201)
+  heyboxFixtures.set('hb-code-invite-bind', {
+    appUserId: 'hb-uid-reviewer-1',
+    nickname: '小黑盒审核员',
+    avatar: null,
+    scope: 'openid profile',
+  })
+  const boundLogin = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-invite-bind', inviteCode: preCreated.body.inviteCode },
+  })
+  assert.equal(boundLogin.response.status, 200)
+  assert.equal(boundLogin.body.ok, true)
+  assert.equal(boundLogin.body.boundAccount, true)
+  assert.equal(boundLogin.body.autoCreated, false)
+  assert.equal(boundLogin.body.user.id, preCreated.body.user.id)
+  assert.equal(boundLogin.body.user.role, 'reviewer')
+  assert.equal(boundLogin.body.user.heyboxBound, true)
+  const reviewerBearer = boundLogin.body.token
+
+  // Trying to bind a different heybox account to the same already-bound invite code returns 409.
+  heyboxFixtures.set('hb-code-invite-conflict', {
+    appUserId: 'hb-uid-other-999',
+    nickname: '冲突盒友',
+    avatar: null,
+    scope: 'openid profile',
+  })
+  const inviteConflict = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-invite-conflict', inviteCode: preCreated.body.inviteCode },
+  })
+  assert.equal(inviteConflict.response.status, 409)
+  assert.equal(inviteConflict.body.error.code, 'heybox_already_bound')
+
+  // Already-bound Heybox identity passing a DIFFERENT user's inviteCode must return 409 (never silently ignore).
+  const otherPreCreated = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: '另一预设账号', role: 'member' },
+  })
+  const existingWithOtherInvite = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-invite-bind', inviteCode: otherPreCreated.body.inviteCode },
+  })
+  assert.equal(existingWithOtherInvite.response.status, 409)
+  assert.equal(existingWithOtherInvite.body.error.code, 'heybox_account_in_use')
+
+  // Already-bound Heybox identity passing an invalid inviteCode returns 401 invalid_invite.
+  const existingWithBadInvite = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-code-invite-bind', inviteCode: 'szms-not-a-real-invite' },
+  })
+  assert.equal(existingWithBadInvite.response.status, 401)
+  assert.equal(existingWithBadInvite.body.error.code, 'invalid_invite')
+
+  // Cross-provider: a user who already bound Heybox can still claim WeChat via invite code without 409!
+  wechatFixtures.set('wx-after-hb', { openid: 'wx-open-after-hb', unionid: 'wx-union-after-hb', nickname: '双绑盒友', avatarUrl: null })
+  const wxStart = await call('/api/auth/wechat/start', {
+    method: 'POST',
+    body: { channel: 'service_account', inviteCode: preCreated.body.inviteCode },
+  })
+  assert.equal(wxStart.response.status, 200)
+  const wxState = new URL(wxStart.body.url).searchParams.get('state')
+  const wxCb = await call(`/api/auth/wechat/callback?code=wx-after-hb&state=${encodeURIComponent(wxState)}`, {
+    cookie: cookieNamed(wxStart.response, 'szms_oauth_state'),
+    redirect: 'manual',
+  })
+  assert.equal(wxCb.response.status, 302)
+  assert.equal(wxCb.response.headers.get('location'), '/workspace')
+  const dualMe = await call('/api/auth/me', { cookie: cookieNamed(wxCb.response, 'szms_session') })
+  assert.equal(dualMe.body.user.id, preCreated.body.user.id)
+  assert.equal(dualMe.body.user.heyboxBound, true)
+  assert.deepEqual(dualMe.body.user.wechatChannels, ['service_account'])
+
+  // 5) Error mapping without leaking error_description.
+  const invalidGrant = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'non-existent-code' },
+  })
+  assert.equal(invalidGrant.response.status, 401)
+  assert.equal(invalidGrant.body.error.code, 'heybox_login_required')
+  assert.ok(!JSON.stringify(invalidGrant.body).includes('SECRET_UPSTREAM_GRANT_DETAIL'))
+
+  heyboxFixtures.set('hb-err-client', {
+    tokenError: {
+      status: 401,
+      body: { error: 'invalid_client', error_description: 'LEAKED_SECRET_CLIENT_INFO' },
+    },
+  })
+  const invalidClient = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-err-client' },
+  })
+  assert.equal(invalidClient.response.status, 503)
+  assert.equal(invalidClient.body.error.code, 'heybox_config_error')
+  assert.ok(!JSON.stringify(invalidClient.body).includes('LEAKED_SECRET_CLIENT_INFO'))
+
+  heyboxFixtures.set('hb-err-token', {
+    userError: {
+      status: 401,
+      body: { error: 'invalid_token', error_description: 'LEAKED_TOKEN_DESC' },
+    },
+  })
+  const invalidToken = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-err-token' },
+  })
+  assert.equal(invalidToken.response.status, 401)
+  assert.equal(invalidToken.body.error.code, 'heybox_login_required')
+  assert.ok(!JSON.stringify(invalidToken.body).includes('LEAKED_TOKEN_DESC'))
+
+  heyboxFixtures.set('hb-err-rate', {
+    tokenError: {
+      status: 429,
+      body: { error: 'rate_limited', error_description: 'LEAKED_RATE_DESC' },
+    },
+  })
+  const rateLimited = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-err-rate' },
+  })
+  assert.equal(rateLimited.response.status, 429)
+  assert.equal(rateLimited.body.error.code, 'rate_limited')
+
+  heyboxFixtures.set('hb-err-500', {
+    tokenError: {
+      status: 500,
+      body: { error: 'server_error', error_description: 'LEAKED_500_DESC' },
+    },
+  })
+  const upstream502 = await call('/api/auth/heybox/login', {
+    method: 'POST',
+    body: { code: 'hb-err-500' },
+  })
+  assert.equal(upstream502.response.status, 502)
+  assert.equal(upstream502.body.error.code, 'heybox_upstream_error')
+
+  // 6) POST /api/auth/heybox/bind: success + conflicts.
+  const bindUserA = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: '绑定测试甲', role: 'member' },
+  })
+  const bindUserB = await call('/api/admin/users', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { displayName: '绑定测试乙', role: 'member' },
+  })
+  const loginAWeb = await call('/api/auth/login', {
+    method: 'POST',
+    body: { code: bindUserA.body.inviteCode },
+  })
+  assert.equal(loginAWeb.response.status, 200)
+  assert.equal('token' in loginAWeb.body, false, 'Web login must NOT expose raw session token')
+  assert.equal(loginAWeb.body.user.heyboxBound, false)
+
+  // Invite code login WITH X-SZMS-Client: heybox-miniapp DOES return { ok: true, user, token }.
+  const loginAMiniapp = await call('/api/auth/login', {
+    method: 'POST',
+    body: { code: bindUserA.body.inviteCode },
+    headers: { 'x-szms-client': 'heybox-miniapp' },
+  })
+  assert.equal(loginAMiniapp.response.status, 200)
+  assert.equal(loginAMiniapp.response.headers.get('cache-control'), 'no-store')
+  assert.equal(loginAMiniapp.body.ok, true)
+  assert.ok(typeof loginAMiniapp.body.token === 'string' && loginAMiniapp.body.token.length >= 20)
+  assert.equal(loginAMiniapp.body.user.id, bindUserA.body.user.id)
+  const bearerA = loginAMiniapp.body.token
+
+  const loginBMiniapp = await call('/api/auth/login', {
+    method: 'POST',
+    body: { code: bindUserB.body.inviteCode },
+    headers: { 'x-szms-client': 'heybox-miniapp' },
+  })
+  const bearerB = loginBMiniapp.body.token
+
+  heyboxFixtures.set('hb-bind-1', {
+    appUserId: 'hb-uid-bind-1',
+    nickname: '绑定盒友甲',
+    avatar: 'https://cdn.xiaoheihe.cn/bind1.png',
+    scope: 'openid profile',
+  })
+  const bindOk = await call('/api/auth/heybox/bind', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+    body: { code: 'hb-bind-1' },
+  })
+  assert.equal(bindOk.response.status, 200)
+  assert.equal(bindOk.body.ok, true)
+  assert.equal(bindOk.body.user.heyboxBound, true)
+
+  // User B trying to bind the same heybox identity -> 409 heybox_account_in_use.
+  const bindConflictOtherUser = await call('/api/auth/heybox/bind', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerB}` },
+    body: { code: 'hb-bind-1' },
+  })
+  assert.equal(bindConflictOtherUser.response.status, 409)
+  assert.equal(bindConflictOtherUser.body.error.code, 'heybox_account_in_use')
+
+  // User A trying to bind a DIFFERENT heybox identity -> 409 heybox_already_bound.
+  heyboxFixtures.set('hb-bind-2', {
+    appUserId: 'hb-uid-bind-2',
+    nickname: '第二个盒友',
+    avatar: null,
+    scope: 'openid profile',
+  })
+  const bindConflictSameUser = await call('/api/auth/heybox/bind', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+    body: { code: 'hb-bind-2' },
+  })
+  assert.equal(bindConflictSameUser.response.status, 409)
+  assert.equal(bindConflictSameUser.body.error.code, 'heybox_already_bound')
+
+  // 7) Bearer token auth across /api/auth/me, /api/shops/:id/review, /api/submissions, /api/submissions/:id/review, and /api/auth/logout.
+  const meBearer = await call('/api/auth/me', { headers: { authorization: `Bearer ${bearerA}` } })
+  assert.equal(meBearer.response.status, 200)
+  assert.equal(meBearer.body.user.id, bindUserA.body.user.id)
+  assert.equal(meBearer.body.user.heyboxBound, true)
+
+  const shopList = await call(`/api/items?q=${encodeURIComponent(ANCHOR.shopName)}`)
+  const shop = shopList.body.items.find((item) => item.name === ANCHOR.shopName)
+  assert.ok(shop)
+  const detail = await call(`/api/items/${encodeURIComponent(shop.id)}`)
+  const recId = detail.body.recommendations[0].id
+
+  const bearerReview = await call(`/api/shops/${encodeURIComponent(shop.id)}/review`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+    body: { content: '小黑盒 Bearer 文字评价' },
+  })
+  assert.equal(bearerReview.response.status, 200)
+  assert.equal(bearerReview.body.review.content, '小黑盒 Bearer 文字评价')
+
+  // GET /api/items/:id with Bearer bypasses public fast-path and exposes myReview!
+  const detailWithBearer = await call(`/api/items/${encodeURIComponent(shop.id)}`, {
+    headers: { authorization: `Bearer ${bearerA}` },
+  })
+  assert.equal(detailWithBearer.response.status, 200)
+  assert.equal(detailWithBearer.response.headers.get('cache-control'), 'private, no-store')
+  assert.equal(detailWithBearer.body.myReview?.content, '小黑盒 Bearer 文字评价')
+
+  // Clean up review via Bearer.
+  await call(`/api/shops/${encodeURIComponent(shop.id)}/review/withdraw`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+    body: {},
+  })
+
+  // Submit & review via Bearer tokens.
+  const bearerSub = await call('/api/submissions', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+    body: {
+      kind: 'recommendation',
+      payload: { shopId: shop.id, dishes: '小黑盒推荐特色菜', notes: ['Bearer 投稿测试'] },
+    },
+  })
+  assert.equal(bearerSub.response.status, 201)
+  const subId = bearerSub.body.submission.id
+
+  const bearerReviewSub = await call(`/api/submissions/${encodeURIComponent(subId)}/review`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${reviewerBearer}` },
+    body: { decision: 'reject', note: '测试拒绝即可' },
+  })
+  assert.equal(bearerReviewSub.response.status, 200)
+  assert.equal(bearerReviewSub.body.submission.status, 'rejected')
+
+  // Logout via Bearer revokes ONLY that Bearer session token.
+  const logoutBearer = await call('/api/auth/logout', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bearerA}` },
+  })
+  assert.equal(logoutBearer.response.status, 200)
+  assert.equal((await call('/api/auth/me', { headers: { authorization: `Bearer ${bearerA}` } })).body.user, null)
+
+  // 8) X-SZMS-Guest header + X-SZMS-Client: heybox-miniapp guestToken return on vote & checkin.
+  const miniappIp = { 'x-forwarded-for': '198.51.100.77', 'x-szms-client': 'heybox-miniapp' }
+  const guestVote = await call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
+    method: 'POST',
+    headers: miniappIp,
+    body: { value: 1 },
+  })
+  assert.equal(guestVote.response.status, 200)
+  assert.equal(guestVote.body.value, 1)
+  assert.match(guestVote.body.guestToken ?? '', /^v1\.[A-Za-z0-9_-]{32,64}\.[A-Za-z0-9_-]{43}$/)
+  const guestToken = guestVote.body.guestToken
+
+  // Checkin using X-SZMS-Guest header reuses same guest identity and returns guestToken.
+  const guestCheckin = await call(`/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+    method: 'POST',
+    headers: { ...miniappIp, 'x-szms-guest': guestToken },
+    body: {},
+  })
+  assert.equal(guestCheckin.response.status, 200)
+  assert.equal(guestCheckin.body.checkedIn, true)
+  assert.equal(guestCheckin.body.guestToken, guestToken)
+
+  // GET /api/items/:id with X-SZMS-Guest reflects guest's myVote & checkedIn.
+  const detailWithGuest = await call(`/api/items/${encodeURIComponent(shop.id)}`, {
+    headers: { 'x-szms-guest': guestToken },
+  })
+  assert.equal(detailWithGuest.body.item.checkedIn, true)
+  assert.equal(detailWithGuest.body.recommendations.find((r) => r.id === recId).myVote, 1)
+
+  // Clean up guest vote & checkin via X-SZMS-Guest; verify web call WITHOUT X-SZMS-Client omits guestToken.
+  const webToggleOff = await call(`/api/recommendations/${encodeURIComponent(recId)}/vote`, {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '198.51.100.77', 'x-szms-guest': guestToken },
+    body: { value: 1 },
+  })
+  assert.equal(webToggleOff.response.status, 200)
+  assert.equal(webToggleOff.body.value, 0)
+  assert.equal('guestToken' in webToggleOff.body, false, 'Web vote response must NOT include guestToken')
+  await call(`/api/shops/${encodeURIComponent(shop.id)}/checkin`, {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '198.51.100.77', 'x-szms-guest': guestToken },
+    body: {},
+  })
+
+  // 9) Disabled Heybox config returns enabled: false and 503 heybox_not_configured.
+  const disabledServer = createServer({
+    dbPath,
+    frontendDir,
+    heyboxClient: createHeyboxClient({}),
+    guestSecret: 'test-disabled-hb-secret',
+  })
+  await new Promise((resolve, reject) => {
+    disabledServer.once('error', reject)
+    disabledServer.listen(0, '127.0.0.1', resolve)
+  })
+  try {
+    const disabledBase = `http://127.0.0.1:${disabledServer.address().port}`
+    const dp = await (await fetch(`${disabledBase}/api/auth/providers`)).json()
+    assert.deepEqual(dp.heybox, { enabled: false })
+    const dl = await fetch(`${disabledBase}/api/auth/heybox/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-szms-csrf': '1' },
+      body: JSON.stringify({ code: 'any' }),
+    })
+    assert.equal(dl.status, 503)
+    assert.equal((await dl.json()).error.code, 'heybox_not_configured')
+  } finally {
+    disabledServer.closeAllConnections?.()
+    await new Promise((resolve) => disabledServer.close(resolve))
+  }
 })
 
